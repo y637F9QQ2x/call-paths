@@ -23,7 +23,7 @@ from call_paths.core.exporters import (
     to_markdown,
     to_text,
 )
-from call_paths.core.models import Connection, PathReport
+from call_paths.core.models import Connection, Gap, PathReport
 
 NAMES = {
     0x401000: "main",
@@ -224,6 +224,14 @@ def test_json_round_trip_of_a_full_report():
     assert from_json("\ufeff" + text) == report
     assert report_to_json(from_json(text)) == text
     assert from_json(report_to_json(report, indent=None)) == report
+
+
+def test_json_round_trip_of_more_than_64_sites_per_edge_and_gap():
+    many = tuple(range(0x401000, 0x401000 + 4 * 300, 4))
+    report = PathReport(title="t", paths=((0x1, 0x2),), sites={(0x1, 0x2): many},
+                        gaps=(Gap(0x1, "unresolved", many),))
+    assert len(many) == 300
+    assert from_json(report_to_json(report)) == report
 
 
 def test_json_keeps_only_what_the_report_mentions():
