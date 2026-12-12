@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
+import runpy
 import sys
 import uuid
 
@@ -91,6 +93,29 @@ def test_two_installations_do_not_share_state(package_name):
 def test_missing_binaryninja_is_tolerated(package_name, monkeypatch):
     monkeypatch.setitem(sys.modules, "binaryninja", None)
     _load_root(package_name)  # the ImportError is swallowed by the entry point
+    assert bn.PluginCommand.registered == []
+
+
+def test_entry_point_is_quiet_outside_a_package():
+    """Run as a plain file (a tool importing it on its own), the failed relative import is swallowed."""
+    namespace = runpy.run_path(os.path.join(ROOT, "__init__.py"))
+    assert "_r" not in namespace
+    assert bn.PluginCommand.registered == []
+
+
+def test_entry_point_reraises_real_import_errors(monkeypatch):
+    """Inside the package, an ImportError that is not about binaryninja reaches Binary Ninja's log."""
+    parent, folder = os.path.split(ROOT)
+    monkeypatch.syspath_prepend(parent)
+    for name in [name for name in sys.modules if name == folder or name.startswith(folder + ".")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, f"{folder}.call_paths.plugin", None)
+    try:
+        with pytest.raises(ImportError):
+            importlib.import_module(folder)
+    finally:
+        for name in [name for name in sys.modules if name == folder or name.startswith(folder + ".")]:
+            sys.modules.pop(name, None)
     assert bn.PluginCommand.registered == []
 
 

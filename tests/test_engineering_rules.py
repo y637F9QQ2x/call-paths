@@ -101,7 +101,19 @@ def test_entry_point_matches_the_required_shape():
     assert [(alias.name, alias.asname) for alias in first.names] == [("register", "_r")]
     call = handler.body[1]
     assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call) and call.value.func.id == "_r"
-    assert handler.handlers[0].type.id == "ImportError"
+    # The newest shape: only a missing Binary Ninja (or a run outside a package) is silent;
+    # every other ImportError inside the plugin is re-raised.
+    (except_handler,) = handler.handlers
+    assert isinstance(except_handler.type, ast.Name) and except_handler.type.id == "ImportError"
+    assert except_handler.name == "_exc"
+    (guard,) = except_handler.body
+    assert isinstance(guard, ast.If)
+    names = {node.id for node in ast.walk(guard.test) if isinstance(node, ast.Name)}
+    attributes = {(node.value.id, node.attr) for node in ast.walk(guard.test)
+                  if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)}
+    assert "__package__" in names and ("_exc", "name") in attributes
+    assert [type(node) for node in guard.body] == [ast.Raise] and guard.body[0].exc is None
+    assert not guard.orelse
 
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
@@ -109,21 +121,76 @@ DANGEROUS_MODULES = {
     "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "requests",
     "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork"}
+DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork",
+                "remove", "unlink", "rmdir", "removedirs"}
+DANGEROUS_OS_PREFIXES = ("spawn", "exec", "posix_spawn", "fork")
+
+
+def _dangerous_os_name(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
-    for level, module, _ in _imports(tree):
+    for level, module, names in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+        if not level and module == "os":
+            for name in names:
+                assert not _dangerous_os_name(name), f"{_rel(path)} imports os.{name}"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+                assert not _dangerous_os_name(func.attr), f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+
+
+DELETING_METHODS = {"unlink", "rmdir", "removedirs", "rmtree"}  # os.remove/os.unlink: see DANGEROUS_OS
+DELETE_HELPER = ("call_paths/plugin.py", "_delete_own_temporary_file")
+
+
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def _deleting_calls(scope: ast.AST) -> list[str]:
+    """Names of the deleting calls made directly in ``scope`` (nested definitions excluded)."""
+    found, pending = [], list(ast.iter_child_nodes(scope))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _DEFINITIONS):
+            continue  # reported under its own name
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in DELETING_METHODS:
+            found.append(node.func.attr)
+        pending.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def test_files_are_deleted_only_by_the_allowlist_helper():
+    """Every call that can delete a file sits in the one commented allowlist helper."""
+    found = []
+    for path in PACKAGE_FILES:
+        tree = _tree(path)
+        for _, module, _ in _imports(tree):
+            assert module.split(".")[0] != "shutil", f"{_rel(path)} imports shutil"
+        scopes = [(tree, "<module>")] + [
+            (node, getattr(node, "name", "<lambda>")) for node in ast.walk(tree) if isinstance(node, _DEFINITIONS)
+        ]
+        for scope, name in scopes:
+            found.extend((_rel(path), name, call) for call in _deleting_calls(scope))
+    assert found == [DELETE_HELPER + ("unlink",)], found
+    with open(os.path.join(PACKAGE, "plugin.py"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "ONLY place where Call Paths deletes a file" in source  # the helper stays documented
+
+
+def test_the_forbidden_call_check_catches_every_variant():
+    for name in ("remove", "unlink", "rmdir", "removedirs", "spawnlp", "spawnvpe", "execvp", "execlpe",
+                 "posix_spawn", "posix_spawnp", "fork", "forkpty", "system", "popen", "startfile"):
+        assert _dangerous_os_name(name), name
+    for name in ("replace", "fdopen", "path", "getpid", "walk"):
+        assert not _dangerous_os_name(name), name
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)

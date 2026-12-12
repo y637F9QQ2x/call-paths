@@ -8,6 +8,7 @@ import pytest
 
 from call_paths import bn_adapter as adapter
 from call_paths import plugin
+from call_paths.core import matching
 
 MENU = "Call Paths\\"
 SINK_NONE = len(plugin._preset_choices("dangerous_sinks")) - 1
@@ -484,6 +485,76 @@ def test_paths_per_sink_respect_the_step_budget(program, monkeypatch):
     assert "used up its step budget" in last_report()["plaintext"]
 
 
+def fan_view():
+    """``start`` reaches ``sink1`` and ``sink2`` through three middle functions each (three paths per sink)."""
+    view = bn.FakeBinaryView()
+    view.add_function(0x1000, "start")
+    view.add_function(0x8000, "sink1")
+    view.add_function(0x9000, "sink2")
+    for index, middle in enumerate((0x2000, 0x3000, 0x4000)):
+        view.add_function(middle, f"middle{index}")
+        view.add_call(0x1000, 0x1010 + index * 8, middle)
+        view.add_call(middle, middle + 0x10, 0x8000)
+        view.add_call(middle, middle + 0x20, 0x9000)
+    return view
+
+
+def test_paths_per_sink_stay_within_the_report_cap(monkeypatch):
+    monkeypatch.setattr(plugin, "MAX_REPORTED_PATHS", 4)
+    view = fan_view()
+    bn.queue_answers("get_form_input", [SINK_NONE, "sink1|sink2", False, 4, 12, 5])
+    run("Sinks Reachable From This Function...", view, view.get_function_at(0x1000))
+    report = plugin._last_report(view)
+    assert len(report.paths) == 4  # 3 + 3 paths exist
+    assert {path[-1] for path in report.paths} == {0x8000, 0x9000}  # every sink keeps a path
+    assert "A report lists at most 4 paths, so some sinks show fewer than 5 paths." in report.notes
+    bn.queue_answers("get_form_input", [SINK_NONE, "sink1|sink2", False, 4, 12, 2])
+    run("Sinks Reachable From This Function...", view, view.get_function_at(0x1000))
+    report = plugin._last_report(view)
+    assert [path[-1] for path in report.paths] == [0x8000, 0x8000, 0x9000, 0x9000]  # within the cap: unchanged
+    assert not any("A report lists at most" in note for note in report.notes)
+
+
+@pytest.mark.parametrize("avoid", ["/x.*/", "LOG_MSG"])  # a pattern, and a name found only ignoring case
+def test_cancelling_while_the_avoid_field_is_resolved_stops_the_search(program, monkeypatch, avoid):
+    split = plugin._split
+
+    def split_then_cancel(text, role):
+        if role == "Avoid":
+            bn.BackgroundTaskThread.started[-1].cancel()  # cancelled while the Avoid field is read
+        return split(text, role)
+
+    def search_must_not_run(*args, **kwargs):
+        raise AssertionError("the search ran after the task was cancelled")
+
+    monkeypatch.setattr(plugin, "_split", split_then_cancel)
+    monkeypatch.setattr(plugin, "search_simple_paths", search_must_not_run)
+    monkeypatch.setattr(matching, "_CHECK_INTERVAL", 1)
+    bn.queue_answers("get_form_input", ["main", "walk_tree", plugin.MODE_ALL, 10, 12, avoid])
+    run("Paths Between Functions...", program.view)
+    assert not bn.reports and not errors()
+    assert any("finding paths was cancelled" in text for text in bn.logged("info"))
+
+
+def test_an_unknown_avoid_name_is_looked_up_once(program, monkeypatch):
+    queries = []
+    find = matching.find_candidates
+
+    def counted(query, names, **kwargs):
+        queries.append(query)
+        return find(query, names, **kwargs)
+
+    monkeypatch.setattr(matching, "find_candidates", counted)
+    bn.queue_answers("get_form_input", ["main", "system", plugin.MODE_K_SHORTEST, 5, 12, "nonexistent_fn"])
+    run("Paths Between Functions...", program.view)
+    assert any("Avoid: no function matches 'nonexistent_fn'." in text for text in errors()), errors()
+    assert queries.count("nonexistent_fn") == 1
+    bn.queue_answers("get_form_input", ["main", "cleanup", plugin.MODE_SHORTEST, 1, 12, "0x401910"])
+    run("Paths Between Functions...", program.view)  # an address inside a function: still one look-up
+    assert queries.count("0x401910") == 1
+    assert "functions the search starts, ends or passes through are never avoided" in last_report()["plaintext"]
+
+
 def test_sinks_with_avoid_and_import_notes(program):
     bn.queue_answers("get_form_input", [SINK_NONE, "system|memcpy", False, 10, 12, 1, False, "run_cmd"])
     run("Sinks Reachable From This Function...", program.view, program.function("main"))
@@ -741,6 +812,52 @@ def test_show_last_result_as_graph(program):
     run("Show Last Result as Graph", program.view)
     graph = bn.reports[-1]
     assert graph["kind"] == "graph" and graph["title"] == "Call paths: main to cleanup" and len(graph["graph"]) == 2
+
+
+def test_results_too_large_for_a_graph_point_to_the_dot_export(program, monkeypatch):
+    monkeypatch.setattr(plugin, "MAX_GRAPH_NODES", 1)
+    bn.queue_answers("get_form_input", ["main", "cleanup", plugin.MODE_SHORTEST, 1, 12])
+    run("Paths Between Functions...", program.view)
+    run("Show Last Result as Graph", program.view)
+    assert not [report for report in bn.reports if report["kind"] == "graph"]
+    assert "2 functions, too many to draw as a graph (at most 1)" in infos()[-1]
+    assert "Graphviz DOT" in infos()[-1]
+    bn.Settings().set_bool(plugin.SETTING_SHOW_GRAPH, True)
+    bn.queue_answers("get_form_input", ["main", "cleanup", plugin.MODE_SHORTEST, 1, 12])
+    run("Paths Between Functions...", program.view)
+    assert [report["kind"] for report in bn.reports] == ["markdown", "markdown"]  # the report, no graph
+    assert any("too many to draw as a graph" in text and "Graphviz DOT" in text for text in bn.logged("info"))
+    monkeypatch.setattr(plugin, "MAX_GRAPH_NODES", 2)  # the boundary itself is drawn
+    bn.queue_answers("get_form_input", ["main", "cleanup", plugin.MODE_SHORTEST, 1, 12])
+    run("Paths Between Functions...", program.view)
+    assert bn.reports[-1]["kind"] == "graph"
+
+
+def test_reports_are_rendered_off_the_ui_thread(program, monkeypatch):
+    """Only showing the finished report runs on the UI thread; rendering it stays on the worker."""
+    bn.set_ui_enabled(True)
+    bn.set_main_thread(False)
+    original_wait = bn.execute_on_main_thread_and_wait
+
+    def on_the_main_thread(func):
+        bn.set_main_thread(True)
+        try:
+            original_wait(func)
+        finally:
+            bn.set_main_thread(False)
+
+    monkeypatch.setattr(bn, "execute_on_main_thread_and_wait", on_the_main_thread)
+    calls = []
+    for name in ("report_to_markdown", "report_to_text", "present_report"):
+        def recorder(*args, _name=name, _original=getattr(adapter, name), **kwargs):
+            calls.append((_name, bn.is_main_thread()))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, name, recorder)
+    bn.queue_answers("get_form_input", ["main", "cleanup", plugin.MODE_SHORTEST, 1, 12])
+    run("Paths Between Functions...", program.view)
+    assert sorted(calls) == [("present_report", True), ("report_to_markdown", False), ("report_to_text", False)]
+    assert last_report()["title"] == "Call paths: main to cleanup" and not errors()
 
 
 # ------------------------------------------------------------------- export

@@ -129,6 +129,24 @@ def test_build_can_be_cancelled_and_reports_progress(program):
     assert adapter.build_snapshot(program.view, progress=broken_progress).function_count == 13  # one thunk merged
 
 
+def test_cancel_is_checked_inside_a_function_with_many_call_sites():
+    view = bn.FakeBinaryView()
+    view.add_function(0x1000, "big", size=0x1000)
+    view.add_function(0x9000, "callee")
+    for index in range(600):
+        view.add_call(0x1000, 0x1004 + index * 4, 0x9000)
+    assert adapter.build_snapshot(view).call_site_count == 600
+
+    view.api_calls.clear()
+
+    def stop() -> bool:
+        return view.api_calls.get("get_callees", 0) > 0  # true once the call sites are being read
+
+    with pytest.raises(SearchCancelled):
+        adapter.build_snapshot(view, should_stop=stop)
+    assert view.api_calls["get_callees"] == adapter._SITE_CANCEL_EVERY  # stopped inside the one function
+
+
 def test_function_names_fallbacks(program):
     func = program.function("main")
     assert adapter.function_names(func) == ("main", ())

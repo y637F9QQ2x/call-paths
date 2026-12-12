@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import random
 import struct
+import time
 
 import pytest
 
@@ -277,3 +279,96 @@ def test_descriptions():
 )
 def test_which_global_symbols_are_exports(info, expected):
     assert global_symbols_are_exports(info) is expected
+
+
+# --------------------------------------------------------------------- fuzzing
+
+FUZZ_SEED = 1234
+FUZZ_ITERATIONS = 3000
+
+
+def fuzz_seeds() -> list[tuple[bytes, list[tuple[int, int, str]]]]:
+    """Valid headers of every kind, each with the fields worth inflating: ``(offset, size, byte order)``."""
+    seeds = []
+    for wide in (True, False):
+        for big in (False, True):
+            order = ">" if big else "<"
+            fields = [(32, 8, order), (54, 2, order), (56, 2, order)] if wide else [
+                (28, 4, order), (42, 2, order), (44, 2, order)]
+            table = 64 if wide else 52
+            entry = 56 if wide else 32
+            for index in range(3):  # p_offset and p_filesz of the first program headers
+                base = table + index * entry
+                fields += [(base + 8, 8, order), (base + 32, 8, order)] if wide else [
+                    (base + 4, 4, order), (base + 16, 4, order)]
+            seeds.append((elf(2, wide=wide, big=big), fields))
+            seeds.append((elf(3, wide=wide, big=big, interp=True, dynamic=[(DT_NEEDED, 1), (DT_FLAGS_1, DF_1_PIE)]),
+                          fields))
+            seeds.append((elf(3, wide=wide, big=big, dynamic=[(DT_SONAME, 1)]), fields))
+            seeds.append((macho(0x2, wide=wide, big=big), [(12, 4, order)]))
+    pe_fields = [(0x3C, 4, "<"), (0x80 + 22, 2, "<")]
+    seeds.append((pe(0x0102), pe_fields))
+    seeds.append((pe(0x2102), pe_fields))
+    for wide in (False, True):
+        entry = 32 if wide else 20
+        fields = [(4, 4, ">")]
+        for index in range(2):
+            fields.append((8 + index * entry + 8, 8 if wide else 4, ">"))
+        seeds.append((fat([macho(0x2), macho(0x6, wide=False)], wide=wide), fields))
+    return seeds
+
+
+def inflated(size: int, data_length: int, rng: random.Random) -> int:
+    top = (1 << (8 * size)) - 1
+    value = rng.choice([0, 1, 2, top, top - 1, top // 2 + 1, data_length, data_length + 1, data_length - 1,
+                        MAX_HEADER_OFFSET, MAX_HEADER_OFFSET + 1, MAX_PROGRAM_HEADERS, MAX_PROGRAM_HEADERS + 1,
+                        MAX_FAT_SLICES, MAX_FAT_SLICES + 1, rng.randrange(top + 1)])
+    return value & top
+
+
+def mutate_image(data: bytes, fields: list[tuple[int, int, str]], seeds, rng: random.Random) -> bytes:
+    buffer = bytearray(data)
+    for _ in range(rng.randint(1, 4)):
+        choice = rng.randrange(6)
+        if choice == 0 and buffer:  # bit flip
+            position = rng.randrange(len(buffer))
+            buffer[position] ^= 1 << rng.randrange(8)
+        elif choice == 1:  # truncation
+            del buffer[rng.randrange(len(buffer) + 1):]
+        elif choice == 2:  # splice in part of another header or random bytes
+            other = rng.choice(seeds)[0] if rng.random() < 0.7 else bytes(rng.randrange(256) for _ in range(16))
+            start = rng.randrange(len(other) + 1)
+            piece = other[start : start + rng.randint(1, 64)]
+            position = rng.randrange(len(buffer) + 1)
+            buffer[position : position + rng.randint(0, len(piece))] = piece
+        elif choice in (3, 4):  # an inflated length, count or offset field
+            offset, size, order = rng.choice(fields)
+            if offset + size <= len(buffer):
+                value = inflated(size, len(buffer), rng)
+                buffer[offset : offset + size] = value.to_bytes(size, "big" if order == ">" else "little")
+        elif buffer:  # random overwrite
+            position = rng.randrange(len(buffer))
+            buffer[position : position + 4] = bytes(rng.randrange(256) for _ in range(4))
+    return bytes(buffer)
+
+
+def test_fuzz_classify_image():
+    """Mutated headers only ever give an ImageInfo or a ParseError, and quickly."""
+    rng = random.Random(FUZZ_SEED)
+    seeds = fuzz_seeds()
+    outcomes = {"info": 0, "error": 0}
+    started = time.perf_counter()
+    for _ in range(FUZZ_ITERATIONS):
+        data, fields = rng.choice(seeds)
+        mutated = mutate_image(data, fields, seeds, rng)
+        try:
+            info = classify(mutated)
+        except ParseError:
+            outcomes["error"] += 1
+            continue
+        assert isinstance(info, ImageInfo)
+        assert info.kind in ("", IMAGE_EXECUTABLE, IMAGE_LIBRARY, IMAGE_OBJECT)
+        outcomes["info"] += 1
+    # Loose bound: only an algorithmic regression (a huge read, a hang) would come near it.
+    assert time.perf_counter() - started < 30.0
+    assert outcomes["info"] and outcomes["error"]  # the mutations reach both outcomes

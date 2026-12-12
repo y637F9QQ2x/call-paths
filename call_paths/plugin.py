@@ -13,7 +13,9 @@ import dataclasses
 import functools
 import json
 import os
+import pathlib
 import re
+import tempfile
 import threading
 import traceback
 from collections import OrderedDict
@@ -80,6 +82,8 @@ MAX_REPORTED_GROUPS = 500
 MAX_REPORTED_PATHS = 5000
 """Largest number of paths or results a dialog accepts (reports stay readable)."""
 MAX_PATHS_PER_SINK = 100
+MAX_GRAPH_NODES = 2000
+"""Largest number of functions a result may have to be drawn as a flow graph."""
 MAX_ALTERNATIVES = 10
 MAX_LAST_RESULTS = 16
 MAX_GAPS_SHOWN = 50
@@ -552,11 +556,28 @@ def _last_report(bv: Any) -> PathReport | None:
         return _LAST_RESULTS.get(adapter.session_key(bv))
 
 
+def _too_large_for_a_graph(report: PathReport) -> str | None:
+    """Why ``report`` is not drawn as a flow graph (too many functions), or ``None`` when it can be."""
+    count = len(report.nodes())
+    if count <= MAX_GRAPH_NODES:
+        return None
+    return (
+        f"“{_short(report.title or 'Call paths', 60)}” has {count} functions, too many to draw as a graph "
+        f"(at most {MAX_GRAPH_NODES}); use Export Last Result to save it as Graphviz DOT instead."
+    )
+
+
 def _publish(bv: Any, report: PathReport) -> None:
+    """Remember and show ``report``; called on the worker thread, so only the showing runs on the UI thread."""
     _remember(bv, report)
-    _interact(lambda: adapter.show_report(bv, report, footer=_FOOTER))
+    title, markdown, plaintext = adapter.render_report(report, footer=_FOOTER)
+    _interact(lambda: adapter.present_report(bv, title, markdown, plaintext))
     if _setting_bool(SETTING_SHOW_GRAPH, False) and report.nodes():
-        _interact(lambda: adapter.show_graph(bv, report))
+        too_large = _too_large_for_a_graph(report)
+        if too_large is not None:
+            bn.log_info(f"{TITLE}: {too_large}")
+        else:
+            _interact(lambda: adapter.show_graph(bv, report))
 
 
 def _snapshot(task: Any, bv: Any) -> tuple[Snapshot, bool]:
@@ -648,7 +669,9 @@ def _imports_hint(snapshot: Snapshot) -> str:
     return f" Imported functions are not in the call graph ({_setting_name(SETTING_INCLUDE_IMPORTS)} is off)."
 
 
-def _resolve(bv: Any, snapshot: Snapshot, value: Any, role: str) -> int:
+def _resolve(
+    bv: Any, snapshot: Snapshot, value: Any, role: str, *, should_stop: Callable[[], bool] | None = None
+) -> int:
     """A node of the call graph for ``value`` (a node already, text typed by the user, or a _Referenced)."""
     if isinstance(value, _Referenced):
         node = adapter.referenced_function(bv, value.address, snapshot)
@@ -665,7 +688,7 @@ def _resolve(bv: Any, snapshot: Snapshot, value: Any, role: str) -> int:
         return node
     text = _as_text(value).strip()
     try:
-        return resolve_function(text, snapshot.names, aliases=snapshot.aliases)
+        return resolve_function(text, snapshot.names, aliases=snapshot.aliases, should_stop=should_stop)
     except ResolveError as exc:
         if exc.candidates:
             preferred = _prefer_targets(snapshot, exc.candidates)
@@ -677,17 +700,26 @@ def _resolve(bv: Any, snapshot: Snapshot, value: Any, role: str) -> int:
                 prompt += f" (the first {len(choices)} are listed)"
             index = _ask_choice(prompt, f"{TITLE}: choose a function", [snapshot.label(node) for node in choices])
             return choices[index]
-        address = parse_address(text)
-        if address is not None:
-            node = snapshot.canonical(address)
-            if snapshot.graph.has_node(node):
-                return node  # for example the address of a merged thunk
-            containing = _containing_function(bv, address)
-            if containing is not None and snapshot.graph.has_node(snapshot.canonical(containing)):
-                return snapshot.canonical(containing)
-        similar = ", ".join(_short(snapshot.names[node]) for node in exc.suggestions[:5])
-        hint = f" Similar names: {similar}." if similar else ""
-        raise _UserError(f"{role}: no function matches {_short(text)!r}.{hint}{_imports_hint(snapshot)}") from None
+        return _resolve_unmatched(bv, snapshot, text, role, exc)
+
+
+def _resolve_unmatched(bv: Any, snapshot: Snapshot, text: str, role: str, exc: ResolveError) -> int:
+    """The node for ``text`` that matched no name: an address in the graph or inside a function, else an error.
+
+    ``exc`` is the :class:`ResolveError` the name look-up raised; its suggestions
+    go into the error message.
+    """
+    address = parse_address(text)
+    if address is not None:
+        node = snapshot.canonical(address)
+        if snapshot.graph.has_node(node):
+            return node  # for example the address of a merged thunk
+        containing = _containing_function(bv, address)
+        if containing is not None and snapshot.graph.has_node(snapshot.canonical(containing)):
+            return snapshot.canonical(containing)
+    similar = ", ".join(_short(snapshot.names[node]) for node in exc.suggestions[:5])
+    hint = f" Similar names: {similar}." if similar else ""
+    raise _UserError(f"{role}: no function matches {_short(text)!r}.{hint}{_imports_hint(snapshot)}") from None
 
 
 def _split(text: str, role: str) -> list[str]:
@@ -697,7 +729,9 @@ def _split(text: str, role: str) -> list[str]:
         raise _UserError(f"{role}: {exc}") from None
 
 
-def _avoid_nodes(bv: Any, snapshot: Snapshot, text: str, keep: Iterable[int]) -> tuple[frozenset[int], str]:
+def _avoid_nodes(
+    bv: Any, snapshot: Snapshot, text: str, keep: Iterable[int], *, should_stop: Callable[[], bool] | None = None
+) -> tuple[frozenset[int], str]:
     """The nodes named by an *Avoid* field (``/regex/`` entries match names) and a summary label.
 
     An ambiguous name avoids every function it matches.  Nodes in ``keep`` (the
@@ -711,12 +745,12 @@ def _avoid_nodes(bv: Any, snapshot: Snapshot, text: str, keep: Iterable[int]) ->
                 matcher = NameMatcher.from_pattern(entry[1:-1])
             except PatternError as exc:
                 raise _UserError(f"Avoid: {entry}: {exc}") from None
-            matched = matcher.match_all(snapshot.names, snapshot.aliases)
+            matched = matcher.match_all(snapshot.names, snapshot.aliases, should_stop=should_stop)
             nodes |= matched
             labels.append(f"{entry} ({_plural(len(matched), 'function')})")
             continue
         try:
-            node = resolve_function(entry, snapshot.names, aliases=snapshot.aliases)
+            node = resolve_function(entry, snapshot.names, aliases=snapshot.aliases, should_stop=should_stop)
             nodes.add(node)
             labels.append(snapshot.label(node))
         except ResolveError as exc:
@@ -724,7 +758,7 @@ def _avoid_nodes(bv: Any, snapshot: Snapshot, text: str, keep: Iterable[int]) ->
                 nodes.update(exc.candidates)
                 labels.append(f"{_short(entry)} ({_plural(len(exc.candidates), 'function')})")
                 continue
-            node = _resolve(bv, snapshot, entry, "Avoid")  # an address inside a function, or an error
+            node = _resolve_unmatched(bv, snapshot, entry, "Avoid", exc)  # an address inside a function, or an error
             nodes.add(node)
             labels.append(snapshot.label(node))
     kept = set(keep)
@@ -735,12 +769,14 @@ def _avoid_nodes(bv: Any, snapshot: Snapshot, text: str, keep: Iterable[int]) ->
     return result, label
 
 
-def _via_nodes(bv: Any, snapshot: Snapshot, text: str) -> list[int]:
+def _via_nodes(
+    bv: Any, snapshot: Snapshot, text: str, *, should_stop: Callable[[], bool] | None = None
+) -> list[int]:
     nodes: list[int] = []
     for entry in _split(text, "Pass through"):
         if entry.startswith("/") and entry.endswith("/") and len(entry) >= 2:
             raise _UserError("Pass through: name each function; patterns are only supported for Avoid.")
-        node = _resolve(bv, snapshot, entry, "Pass through")
+        node = _resolve(bv, snapshot, entry, "Pass through", should_stop=should_stop)
         if node in nodes:
             raise _UserError(f"Pass through: {snapshot.label(node)} is listed twice.")
         nodes.append(node)
@@ -997,23 +1033,25 @@ def _budget_note() -> str:
     )
 
 
-def _reachable(snapshot: Snapshot, node: int, depth: int, *, reverse: bool = False) -> dict[int, int]:
+def _reachable(
+    snapshot: Snapshot, node: int, depth: int, *, reverse: bool = False, should_stop: Callable[[], bool] | None = None
+) -> dict[int, int]:
     """Every function ``node`` reaches (or, with ``reverse``, that reaches it) with its call distance."""
-    return shortest_path_lengths(snapshot.graph, node, depth, reverse=reverse)
+    return shortest_path_lengths(snapshot.graph, node, depth, reverse=reverse, should_stop=should_stop)
 
 
 def _run_paths(task: Any, bv: Any, query: PathQuery) -> PathReport:
     snapshot, reused = _snapshot(task, bv)
-    source = _resolve(bv, snapshot, query.source, "From")
-    target = _resolve(bv, snapshot, query.target, "To")
-    via = _via_nodes(bv, snapshot, query.via)
+    stop = _stopper(task)
+    source = _resolve(bv, snapshot, query.source, "From", should_stop=stop)
+    target = _resolve(bv, snapshot, query.target, "To", should_stop=stop)
+    via = _via_nodes(bv, snapshot, query.via, should_stop=stop)
     for node in via:
         if node in (source, target):
             raise _UserError(f"Pass through: {snapshot.label(node)} is the start or the end of the path.")
-    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {source, target, *via})
+    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {source, target, *via}, should_stop=stop)
     task.progress = f"{TITLE}: searching paths"
     graph = snapshot.graph
-    stop = _stopper(task)
     cycle = source == target
     notes: list[str] = []
     if cycle or via:
@@ -1067,7 +1105,7 @@ def _run_paths(task: Any, bv: Any, query: PathQuery) -> PathReport:
                 f"with at most {_plural(query.depth, 'call')}{constraint}."
             )
         if result.reason != "max_steps":
-            region = _reachable(snapshot, source, query.depth)
+            region = _reachable(snapshot, source, query.depth, should_stop=stop)
     notes.extend(_result_notes(result, query))
     summary = [("From", snapshot.label(source)), ("To", snapshot.label(target))]
     if cycle:
@@ -1096,7 +1134,7 @@ def _run_sinks_from(task: Any, bv: Any, start: int, query: MatchQuery) -> PathRe
     task.progress = f"{TITLE}: matching sinks"
     sinks = query.sinks.match_all(snapshot.names, snapshot.aliases, should_stop=stop)
     sinks.discard(source)
-    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {source})
+    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {source}, should_stop=stop)
     matched = len(sinks)
     sinks -= avoid
     task.progress = f"{TITLE}: searching paths"
@@ -1117,21 +1155,34 @@ def _run_sinks_from(task: Any, bv: Any, start: int, query: MatchQuery) -> PathRe
         paths = []
         budget = _step_limit()
         exhausted = False
+        # Further paths share what is left of the report cap; every shown sink keeps its first path.
+        room = MAX_REPORTED_PATHS - len(shown)
+        capped = False
         for path in shown:
-            if budget <= 0:
-                exhausted = True
+            wanted = min(query.per_sink, 1 + room)
+            if budget <= 0 or wanted <= 1:
+                exhausted = exhausted or budget <= 0
+                capped = capped or wanted < query.per_sink
                 paths.append(tuple(path))
                 continue
             blocked = avoid | (sinks - {path[-1]}) if query.stop_at_first else avoid
             result = search_k_shortest(
-                snapshot.graph, source, path[-1], query.per_sink, query.depth, avoid=blocked,
+                snapshot.graph, source, path[-1], wanted, query.depth, avoid=blocked,
                 max_steps=budget, should_stop=stop,
             )
             budget -= max(result.steps, 1)
             exhausted = exhausted or result.reason == "max_steps"
-            paths.extend(result.paths or (tuple(path),))
+            found = result.paths or (tuple(path),)
+            room -= len(found) - 1
+            capped = capped or wanted < query.per_sink
+            paths.extend(found)
         if exhausted:
             notes.append(_budget_note())
+        if capped:
+            notes.append(
+                f"A report lists at most {MAX_REPORTED_PATHS} paths, so some sinks show fewer than "
+                f"{query.per_sink} paths."
+            )
     if not sinks:
         if matched:
             notes.append(f"Every function matching the sink definition ({matched}) is avoided.")
@@ -1164,7 +1215,7 @@ def _run_sinks_from(task: Any, bv: Any, start: int, query: MatchQuery) -> PathRe
     ]
     if avoid_label:
         summary.append(("Avoiding", avoid_label))
-    region = {} if paths else _reachable(snapshot, source, query.depth)
+    region = {} if paths else _reachable(snapshot, source, query.depth, should_stop=stop)
     report = _build_report(
         bv, snapshot, reused, title=f"Sinks reachable from {snapshot.names.get(source, hex(source))}",
         summary=summary, notes=notes, region=region, paths=tuple(paths), label_by="end",
@@ -1189,7 +1240,9 @@ def _run_connections(task: Any, bv: Any, query: MatchQuery, sink: int | None = N
         sinks = {target}
         sources.discard(target)
         group_by = "source"
-    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, sinks if sink is not None else ())
+    avoid, avoid_label = _avoid_nodes(
+        bv, snapshot, query.avoid, sinks if sink is not None else (), should_stop=stop
+    )
     sources -= avoid
     sinks -= avoid
     sink_text = (f"{query.sink_label}: {_plural(len(sinks), 'matching function')}" if sink is None
@@ -1320,7 +1373,7 @@ def _run_entry_paths(task: Any, bv: Any, end: int, query: EntryQuery) -> PathRep
     task.progress = f"{TITLE}: finding starting points"
     roots, what, notes = _starting_points(bv, snapshot, query, stop)
     own_role = roots.pop(target, None)
-    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {target})
+    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {target}, should_stop=stop)
     task.progress = f"{TITLE}: searching paths"
     found = shortest_paths_from_sources(snapshot.graph, roots, target, query.depth, avoid=avoid, should_stop=stop)
     # Entry points first, then exports, then uncalled functions; each group closest first.
@@ -1360,7 +1413,7 @@ def _run_entry_paths(task: Any, bv: Any, end: int, query: EntryQuery) -> PathRep
     ]
     if avoid_label:
         summary.append(("Avoiding", avoid_label))
-    region = {} if ordered else _reachable(snapshot, target, query.depth, reverse=True)
+    region = {} if ordered else _reachable(snapshot, target, query.depth, reverse=True, should_stop=stop)
     roles = {path[0]: ROLE_HEADINGS[roots[path[0]]] for path in shown if roots[path[0]] in ROLE_HEADINGS}
     report = _build_report(
         bv, snapshot, reused, title=f"Paths from entry points to {snapshot.names.get(target, hex(target))}",
@@ -1412,19 +1465,57 @@ _EXPORTS: tuple[tuple[str, str, Callable[[PathReport], str]], ...] = (
     ("Markdown", "md", report_to_markdown),
 )
 _UNSAFE_FILE_CHARACTERS = re.compile(r"[^A-Za-z0-9._-]+")
+_TEMPORARY_PREFIX = ".call-paths-"
+_TEMPORARY_SUFFIX = ".tmp"
+
+
+# ------------------------------------------------------------- file deletion
+#
+# This helper is the ONLY place where Call Paths deletes a file, and it works as
+# an allowlist. A path is deleted only when both hold:
+#   1. the caller created that very file during the current call and passes it
+#      in ``created`` (today only _write_text, for its own mkstemp file), and
+#   2. its name is one of Call Paths' temporary names (".call-paths-*.tmp").
+# Any other path is refused with ValueError and left untouched, so an export
+# target, a user file or anything else on disk is never deleted.
+
+
+def _delete_own_temporary_file(path: str, created: Iterable[str]) -> bool:
+    """Delete ``path`` only if it is a temporary file the current call created.
+
+    Returns whether the file was deleted; a file that is already gone or cannot
+    be deleted is left as it is (``False``), so the caller's own error is kept.
+    """
+    if path not in frozenset(created):
+        raise ValueError(f"refusing to delete {path!r}: the current call did not create it")
+    name = os.path.basename(path)
+    if not (name.startswith(_TEMPORARY_PREFIX) and name.endswith(_TEMPORARY_SUFFIX)):
+        raise ValueError(f"refusing to delete {path!r}: it is not a {TITLE} temporary file")
+    try:
+        pathlib.Path(path).unlink()
+    except OSError:
+        return False
+    return True
 
 
 def _write_text(path: str, text: str) -> None:
-    """Write ``text`` as UTF-8 through a temporary file, replacing ``path`` atomically."""
+    """Write ``text`` as UTF-8 through a temporary file, replacing ``path`` atomically.
+
+    The temporary file gets a random name created exclusively (``mkstemp``), so
+    a file or link planted in the directory is never followed or overwritten.
+    When the write fails, that temporary file (and nothing else) is deleted
+    through :func:`_delete_own_temporary_file`.
+    """
     directory = os.path.dirname(os.path.abspath(path))
-    temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    handle, temporary = tempfile.mkstemp(prefix=_TEMPORARY_PREFIX, suffix=_TEMPORARY_SUFFIX, dir=directory)
+    created = (temporary,)
     try:
-        with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
         os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.remove(temporary)
+    except BaseException:
+        _delete_own_temporary_file(temporary, created)
+        raise
 
 
 def _default_file_name(bv: Any, report: PathReport, extension: str) -> str:
@@ -1456,8 +1547,12 @@ def _export(bv: Any) -> str | None:
         raise _Cancelled()
     if not os.path.splitext(path)[1]:
         path += f".{extension}"
-    _write_text(path, render(report))
-    _message(TITLE, f"Exported “{name}” as {label} to {path}")
+
+    def work(task: Any) -> None:  # rendering a large report takes a while: off the UI thread
+        _write_text(path, render(report))
+        _message(TITLE, f"Exported “{name}” as {label} to {path}")
+
+    _start("Export Last Result", work)
     return path
 
 
@@ -1579,7 +1674,11 @@ def cmd_show_graph(bv: Any) -> None:
     elif not report.nodes():
         _message(TITLE, f"“{_short(report.title, 60)}” found nothing, so there is no graph to show.")
     else:
-        adapter.show_graph(bv, report)
+        too_large = _too_large_for_a_graph(report)
+        if too_large is not None:
+            _message(TITLE, too_large)
+        else:
+            adapter.show_graph(bv, report)
 
 
 @_command("Export Last Result")

@@ -18,18 +18,18 @@ are enabled once a search has run on the file.
 
 | Command | What it does |
 | --- | --- |
-| Paths Between Functions | Asks for two functions (name or address) and a search mode, then lists the call paths from the first to the second. Giving the same function twice lists the call cycles through it. |
-| Paths From This Function | The same, starting at the current function. |
-| Paths To This Function | The same, ending at the current function. |
-| Paths From Entry Points To This Function | The shortest call path from every entry point (optionally also every exported function, every function nobody calls, or functions matching a pattern) to the current function. See "Entry point searches". |
-| Paths To The Function Referenced Here | The same as *Paths Between Functions*, ending at the function called or referenced by the instruction at the cursor; *From* starts out as the current function. |
-| Sinks Reachable From This Function | The shortest call path (or the K shortest) from the current function to every function matching a sink definition. With a custom pattern this finds paths to any set of functions. |
-| Sources Reaching This Function | For every function matching a source definition, the shortest *connection* (see below) between it and the current function. |
-| Sources To Sinks | For every function matching a sink definition, the shortest connection to any function matching a source definition. |
-| Recursive Function Groups | Groups of mutually recursive functions (strongly connected components of the call graph) and self-recursive functions. |
-| Show Last Result as Graph | Opens the last result of the current file as a flow graph. |
-| Export Last Result | Saves the last result of the current file as Graphviz DOT, JSON or Markdown. The dialog names the result; the suggested file name is made of the file and the result title. |
-| Rebuild Call Graph | Reads the call graph again (see "Caching"). |
+| Plugins > Call Paths > Paths Between Functions... | Asks for two functions (name or address) and a search mode, then lists the call paths from the first to the second. Giving the same function twice lists the call cycles through it. |
+| Plugins > Call Paths > Paths From This Function... | The same, starting at the current function. |
+| Plugins > Call Paths > Paths To This Function... | The same, ending at the current function. |
+| Plugins > Call Paths > Paths From Entry Points To This Function... | The shortest call path from every entry point (optionally also every exported function, every function nobody calls, or functions matching a pattern) to the current function. See "Entry point searches". |
+| Plugins > Call Paths > Paths To The Function Referenced Here... | The same as *Paths Between Functions*, ending at the function called or referenced by the instruction at the cursor; *From* starts out as the current function. |
+| Plugins > Call Paths > Sinks Reachable From This Function... | The shortest call path (or the K shortest) from the current function to every function matching a sink definition. With a custom pattern this finds paths to any set of functions. |
+| Plugins > Call Paths > Sources Reaching This Function... | For every function matching a source definition, the shortest *connection* (see below) between it and the current function. |
+| Plugins > Call Paths > Sources To Sinks... | For every function matching a sink definition, the shortest connection to any function matching a source definition. |
+| Plugins > Call Paths > Recursive Function Groups | Groups of mutually recursive functions (strongly connected components of the call graph) and self-recursive functions. |
+| Plugins > Call Paths > Show Last Result as Graph | Opens the last result of the current file as a flow graph (results with more than 2000 functions are not drawn; export them as Graphviz DOT instead). |
+| Plugins > Call Paths > Export Last Result... | Saves the last result of the current file as Graphviz DOT, JSON or Markdown, in a background task. The dialog names the result; the suggested file name is made of the file and the result title. |
+| Plugins > Call Paths > Rebuild Call Graph | Reads the call graph again (see "Caching"). |
 
 Searches run in a background task that can be cancelled from the status bar.
 Results open as a Markdown report in which every function and call site is a
@@ -183,14 +183,21 @@ can be used whole or by category; the settings *Additional Input APIs* and
 
 Patterns run against names that come from the binary under analysis, so they
 are checked before use. Rejected are: patterns longer than 1000 characters;
-back-references and conditional groups; verbose mode; a repeated element
-(`*`, `+`, `{m,n}`) that itself contains a repetition, an optional part or an
-alternation (for example `(a+)+` or `(a|ab)*`); more than three variable
-repetitions; counts above 1000; groups nested deeper than 32 levels; syntax
-Python warns about (such as `[[a]`). Names longer than 1024 characters are
-never matched against a regular expression (presets have no such limit). These
-rules remove the constructs known to cause exponential backtracking; a pattern
-with several unbounded wildcards can still be slow on very long names.
+back-references and conditional groups; verbose mode; global flags such as
+`(?i)` anywhere but at the start; a repeated element (`*`, `+`, `{m,n}`) that
+itself contains a repetition, an optional part or an alternation (for example
+`(a+)+` or `(a|ab)*`); more than three variable repetitions; more than 4096
+ways to combine optional parts and alternatives in sequence (each `?` doubles
+the count and each group of alternatives multiplies it by its number of
+branches, so `a?a?a?...aaa` with 13 or more `a?` is rejected); counts above
+1000; groups nested deeper than 32 levels; syntax Python warns about as
+ambiguous (a possible nested set such as `[[a]` or a set operation such as
+`[a--b]`). Names longer than 1024 characters are never matched against a
+regular expression (presets have no such limit). These rules reject the
+pattern shapes that make Python's backtracking engine take exponential time;
+a pattern with several unbounded wildcards can still be slow (polynomially)
+on very long names, and a search that matches names stays cancellable while
+it does.
 
 ## How the call graph is built
 
@@ -281,29 +288,84 @@ written before `edge_kinds`, `gaps`, `label_by` and `roles` existed still load.
 
 All settings are under **Settings > Call Paths**.
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `call_paths.maxDepth` | 12 | Default maximum calls per path in the dialogs (1-256). |
-| `call_paths.maxPaths` | 10 | Default number of paths or results in the dialogs (1-1000). |
-| `call_paths.includeImports` | on | Add import call targets as nodes. |
-| `call_paths.mergeThunks` | on | Merge thunks (PLT and jump stubs) into their targets. |
-| `call_paths.includeReferences` | off | Add reference edges for address-taken functions. |
-| `call_paths.waitForAnalysis` | on | Wait for Binary Ninja's analysis before searching. |
-| `call_paths.showGraph` | off | Also open every result as a flow graph. |
-| `call_paths.cacheGraph` | on | Reuse the call graph between searches. |
-| `call_paths.stepLimit` | 2000000 | Work budget of the K-shortest, all-paths, waypoint and cycle searches (1000-200000000). |
-| `call_paths.extraSources` | empty | Names added to the *All input APIs* preset. |
-| `call_paths.extraSinks` | empty | Names added to the *All dangerous sinks* preset. |
+| Setting | Title | Default | Meaning |
+| --- | --- | --- | --- |
+| `call_paths.maxDepth` | Default Maximum Calls per Path | 12 | Default maximum calls per path in the dialogs (1-256). |
+| `call_paths.maxPaths` | Default Number of Results | 10 | Default number of paths or results in the dialogs (1-1000). |
+| `call_paths.includeImports` | Include Imported Functions | on | Add import call targets as nodes. |
+| `call_paths.mergeThunks` | Merge Thunks Into Their Targets | on | Merge thunks (PLT and jump stubs) into their targets. |
+| `call_paths.includeReferences` | Include Address-Taken References | off | Add reference edges for address-taken functions. |
+| `call_paths.waitForAnalysis` | Wait for Analysis to Finish | on | Wait for Binary Ninja's analysis before searching. |
+| `call_paths.showGraph` | Also Show Results as a Graph | off | Also open every result as a flow graph (up to 2000 functions). |
+| `call_paths.cacheGraph` | Reuse the Call Graph Between Searches | on | Reuse the call graph between searches. |
+| `call_paths.stepLimit` | Search Step Limit | 2000000 | Work budget of the K-shortest, all-paths, waypoint and cycle searches (1000-200000000). |
+| `call_paths.extraSources` | Additional Input APIs | empty | Names added to the *All input APIs* preset. |
+| `call_paths.extraSinks` | Additional Dangerous Sinks | empty | Names added to the *All dangerous sinks* preset. |
 
 ## Limits
 
 * Call graph: at most 4,000,000 nodes and 40,000,000 edges; a larger graph is
   cut off and every report says that it is incomplete.
 * Paths: at most 256 calls; at most 1000 paths for K shortest and 5000 paths
-  or results for the other searches; at most 100 paths per sink; at most 16
-  functions to pass through.
+  or results for the other searches; at most 100 paths per sink and 5000 paths
+  per report (when *Paths per sink* would exceed that, every sink keeps its
+  shortest path, later sinks get fewer further paths, and the report says
+  so); at most 16 functions to pass through.
 * Recursion report: the 500 largest groups. Incomplete call information: the
   50 most relevant records (see above).
+* Flow graphs: results with at most 2000 functions are drawn; a larger one is
+  not drawn (the log or a message says so) and can be exported as Graphviz
+  DOT instead.
+
+## Prior art
+
+Finding the call paths between functions is a long-established idea, and Call
+Paths is indebted to the tools that made it familiar. Sincere thanks to their
+authors:
+
+* [IDA Pro](https://hex-rays.com/ida-pro) by Hex-Rays (commercial): its
+  proximity browser has offered *Find path* between two nodes since IDA 6.2
+  (2011), and its Pathfinder window (IDA 9.4) finds call paths through an
+  ordered list of waypoints, with functions to exclude, a shortest-path-only
+  option and a depth limit.
+* [alleycat](https://github.com/devttys0/ida/tree/master/plugins/alleycat) by
+  devttys0 (MIT), an IDA Pro plugin that finds call paths between functions and
+  to code blocks and draws them as interactive graphs.
+* [codepaths](https://github.com/epinna/codepaths) by epinna (GPL-3.0), a
+  command-line tool built on radare2 that finds the code paths between two
+  functions.
+* [JARVIS](https://github.com/carlosgprado/jarvis) by carlosgprado (no license
+  stated), whose IDA Pro plugin can list the connections between functions
+  that accept input and functions that call dangerous APIs.
+* [Mole](https://github.com/cyber-defence-campus/mole) by Damian Pfammatter and
+  Sergio Paganoni of the Cyber-Defence Campus (Apache-2.0), a Binary Ninja
+  plugin that follows data from source to sink functions with static backward
+  slicing, a much deeper analysis than the call-graph search of Call Paths.
+* [Binja-nxg](https://github.com/Heersin/Binja-nxg) by Heersin (MIT), a Binary
+  Ninja plugin that builds NetworkX graphs and call chains and can find a path
+  between two nodes.
+* [Callgraph](https://github.com/psifertex/callgraph) by Josh Watson and Jordan
+  Wiens (MIT), [Calltree](https://github.com/elbiazo/calltree) by Eric Biazo
+  (MIT), [Ariadne](https://github.com/seeinglogic/ariadne) by Mark Griffin (MIT)
+  and [BNCallGraph](https://github.com/borzacchiello/bncallgraph) by
+  borzacchiello (no license stated), Binary Ninja plugins that show the call
+  graph or call tree around a function.
+* [NetworkX](https://github.com/networkx/networkx) by the NetworkX Developers
+  (BSD-3-Clause), whose `all_simple_paths` and `shortest_simple_paths` answer
+  the same questions for any graph in a script.
+
+The searches follow published algorithms: breadth-first and depth-first
+search, Jin Y. Yen's K shortest loopless paths ("Finding the K Shortest
+Loopless Paths in a Network", *Management Science* 17(11), 1971) and Robert E.
+Tarjan's strongly connected components ("Depth-First Search and Linear Graph
+Algorithms", *SIAM Journal on Computing* 1(2), 1972).
+
+Call Paths is a modest, independent helper that brings part of what these tools
+do into Binary Ninja. No code from these projects is used; this implementation
+follows the public descriptions of these algorithms and the public Binary
+Ninja API documentation. Call Paths is not affiliated with or endorsed by
+Hex-Rays, the Cyber-Defence Campus, the NetworkX Developers, Vector 35 or the
+authors of these tools.
 
 ## Development
 
@@ -320,19 +382,22 @@ python -m coverage run -m pytest tests/ && python -m coverage report
 
 What the tests cover:
 
-* Known-answer vectors from CLRS (BFS distances of Figure 22.3, strongly
-  connected components of Figure 22.9), Wikipedia's strongly connected
-  components example, the NetworkX documentation examples for simple paths
-  and shortest simple paths, and closed-form path counts (OEIS A000522 for
-  complete graphs, central binomial coefficients for grids, d! for
-  hypercubes).
+* Known answers on small graphs made up for the tests and worked out by hand
+  (breadth-first distances and the number of shortest paths, strongly
+  connected components and their order, simple paths of a complete graph and
+  of a cycle), each checked again by a brute-force oracle, and closed-form
+  path counts (ordered selections of inner nodes for complete graphs, central
+  binomial coefficients for grids, d! for hypercubes). Every test input is
+  generated by the tests; no third-party data is bundled.
 * Differential tests against brute-force enumeration on thousands of seeded
   random graphs (shortest paths and their number, K shortest, all simple
   paths, paths with avoided functions and waypoints, cycles, multi-target
   searches, components, connections).
 * Seeded fuzzing (2,000 or more iterations each) of the JSON reader, the
   pattern checker (cross-checked against the standard library's own regex
-  parser), function look-up, base names and graph inputs.
+  parser), the file-header classifier (bit flips, truncation and inflated
+  offsets and counts in ELF, PE, Mach-O and universal headers), function
+  look-up, base names and graph inputs.
 * A golden DOT test plus a DOT syntax check, JSON round trips, and a
   100,000-node random graph on which a full breadth-first search is checked
   for correctness and linear-time scaling.
@@ -348,4 +413,6 @@ commands were exercised through the stand-in only.
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Call Paths contains no third-party code or data.
+
+MIT, see [LICENSE](LICENSE).

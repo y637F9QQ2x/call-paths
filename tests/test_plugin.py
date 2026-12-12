@@ -455,6 +455,79 @@ def test_failed_writes_remove_the_temporary_file(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_failed_writes_delete_only_their_own_temporary_file(tmp_path, monkeypatch):
+    """The cleanup goes through the allowlist helper with exactly the file mkstemp created."""
+    existing = tmp_path / "x.json"
+    existing.write_text("previous export", encoding="utf-8")
+    other = tmp_path / ".call-paths-unrelated.tmp"
+    other.write_text("not ours", encoding="utf-8")
+    deleted = []
+    real_delete = plugin._delete_own_temporary_file
+
+    def recording_delete(path, created):
+        deleted.append((path, tuple(created)))
+        return real_delete(path, created)
+
+    def failing_replace(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(plugin, "_delete_own_temporary_file", recording_delete)
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with pytest.raises(OSError, match="disk full"):
+        plugin._write_text(str(existing), "new text")
+    ((path, created),) = deleted
+    assert created == (path,)
+    name = os.path.basename(path)
+    assert name.startswith(".call-paths-") and name.endswith(".tmp") and name != other.name
+    assert sorted(item.name for item in tmp_path.iterdir()) == [other.name, "x.json"]
+    assert existing.read_text(encoding="utf-8") == "previous export"
+    assert other.read_text(encoding="utf-8") == "not ours"
+
+
+def test_the_delete_helper_refuses_every_file_the_call_did_not_create(tmp_path):
+    user_file = tmp_path / "report.json"
+    user_file.write_text("keep", encoding="utf-8")
+    lookalike = tmp_path / ".call-paths-abc.tmp"
+    lookalike.write_text("keep too", encoding="utf-8")
+    with pytest.raises(ValueError, match="did not create it"):
+        plugin._delete_own_temporary_file(str(lookalike), ())
+    with pytest.raises(ValueError, match="did not create it"):
+        plugin._delete_own_temporary_file(str(user_file), (str(lookalike),))
+    with pytest.raises(ValueError, match="not a Call Paths temporary file"):
+        plugin._delete_own_temporary_file(str(user_file), (str(user_file),))
+    assert user_file.read_text(encoding="utf-8") == "keep"
+    assert lookalike.read_text(encoding="utf-8") == "keep too"
+    assert plugin._delete_own_temporary_file(str(lookalike), [str(lookalike)]) is True
+    assert not lookalike.exists()
+    assert plugin._delete_own_temporary_file(str(lookalike), [str(lookalike)]) is False  # already gone
+    assert user_file.read_text(encoding="utf-8") == "keep"
+
+
+def test_exports_never_follow_a_planted_temporary_file(tmp_path):
+    """The temporary file is created exclusively under a random name, never at a guessable one."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    planted = tmp_path / f".x.json.{os.getpid()}.tmp"  # the name older versions wrote through
+    try:
+        os.symlink(victim, planted)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links cannot be created here")
+    plugin._write_text(str(tmp_path / "x.json"), "report text")
+    assert victim.read_text(encoding="utf-8") == "keep me"
+    assert (tmp_path / "x.json").read_text(encoding="utf-8") == "report text"
+    assert not list(tmp_path.glob(".call-paths-*.tmp"))
+
+
+def test_exports_run_in_a_background_task(program, tmp_path):
+    search(program)
+    bn.queue_answers("get_choice_input", 1)
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "result.json"))
+    run("Export Last Result...", program.view)
+    task = bn.BackgroundTaskThread.started[-1]
+    assert task._label == "Export Last Result" and task.can_cancel and task.finished
+    assert (tmp_path / "result.json").is_file()
+
+
 def test_results_are_kept_per_file(program, monkeypatch):
     monkeypatch.setattr(plugin, "MAX_LAST_RESULTS", 2)
     search(program)

@@ -8,18 +8,19 @@ name with linker and import decorations removed (see :func:`base_name`).
 User patterns run on names taken from the binary under analysis, so they are
 checked before use: their size is capped and constructs that make Python's
 backtracking engine take exponential time (nested or quantified repetition,
-quantified alternation, back-references) are rejected with
-:class:`PatternError`.  Names longer than :data:`MAX_MATCH_NAME_LENGTH`
-characters are never matched against a regular expression.
+quantified alternation, long sequences of optional parts and alternatives,
+back-references) are rejected with :class:`PatternError`.  Names longer than
+:data:`MAX_MATCH_NAME_LENGTH` characters are never matched against a regular
+expression.
 """
 
 from __future__ import annotations
 
 import re
-import warnings
+import time
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from .errors import PatternError, ResolveError, SearchCancelled
 from .graph import MAX_NODE_ID
@@ -34,6 +35,7 @@ __all__ = [
     "CombinedMatcher",
     "earlier_same_name",
     "split_references",
+    "MAX_CHOICE_WAYS",
     "MAX_GROUP_DEPTH",
     "MAX_MATCH_NAME_LENGTH",
     "MAX_PATTERN_LENGTH",
@@ -61,10 +63,20 @@ MAX_REPEAT_BOUND = 1000
 """Largest accepted ``{m,n}`` count."""
 MAX_VARIABLE_REPEATS = 3
 """Most variable repetitions (``*``, ``+``, ``{m,n}``) one pattern may contain."""
+MAX_CHOICE_WAYS = 4096
+"""Most ways a pattern's optional parts (``?``) and alternatives (``|``) may combine to match.
+
+Each optional part doubles the count and each group of alternatives multiplies
+it by its number of branches, so a sequence such as ``a?a?a?...aaa`` (which
+makes the backtracking engine take time exponential in its length) is
+rejected once the product exceeds this bound.
+"""
 MAX_QUERY_LENGTH = 4096
 MAX_REFERENCES = 256
 """Most entries :func:`split_references` accepts in one list."""
 _CHECK_INTERVAL = 4096
+_POLL_SECONDS = 0.1
+"""A long scan also asks whether to stop at least this often (slow regular expressions on long names)."""
 
 # ------------------------------------------------------------------ presets
 #
@@ -274,6 +286,14 @@ _FLAG_LETTERS = frozenset("aiLmsux")
 class _Frame:
     alternation: bool = False
     choice: bool = False  # contains a quantifier with a choice or a nested alternation
+    ways: int = 1  # ways to match the current branch (product of its optional parts and groups)
+    done: int = 0  # ways to match the branches before the current one (their sum)
+
+
+def _choice_ways_error(index: int) -> PatternError:
+    return PatternError(
+        f"more than {MAX_CHOICE_WAYS} ways to match optional parts and alternatives in sequence", index
+    )
 
 
 def _quantifier_at(pattern: str, index: int) -> tuple[int, int, int] | None:
@@ -316,9 +336,11 @@ def check_pattern(pattern: str) -> None:
     """Raise :class:`PatternError` for patterns that are unsafe to run.
 
     The check is conservative.  Rejected are: back-references and conditional
-    groups; verbose mode; a repeated (``*``, ``+``, ``{m,n}`` with n > 1)
-    element that itself contains a repetition, an optional part or an
-    alternation; more than :data:`MAX_VARIABLE_REPEATS` variable repetitions;
+    groups; verbose mode; global flags (``(?i)``) anywhere but at the start; a
+    repeated (``*``, ``+``, ``{m,n}`` with n > 1) element that itself contains
+    a repetition, an optional part or an alternation; more than
+    :data:`MAX_VARIABLE_REPEATS` variable repetitions; more than
+    :data:`MAX_CHOICE_WAYS` ways to combine optional parts and alternatives;
     repetition counts above :data:`MAX_REPEAT_BOUND`; groups nested deeper than
     :data:`MAX_GROUP_DEPTH`.  Syntax errors are left to :func:`compile_pattern`.
     """
@@ -331,6 +353,7 @@ def check_pattern(pattern: str) -> None:
     variable = 0
     index = 0
     end = len(pattern)
+    flags_end = 0  # the pattern up to here holds only global flags and comments
     while index < end:
         char = pattern[index]
         if char == "\\":
@@ -362,6 +385,8 @@ def check_pattern(pattern: str) -> None:
                     close = pattern.find(")", index)
                     if close < 0:
                         raise PatternError("unterminated comment", index)
+                    if index == flags_end:
+                        flags_end = close + 1
                     index = close + 1
                     continue  # comments are transparent: the previous atom stays repeatable
                 if kind == "(":
@@ -393,8 +418,11 @@ def check_pattern(pattern: str) -> None:
                         position += 1
                     closer = pattern[position : position + 1]
                     if closer == ")":
+                        # Python 3.11+ rejects global flags elsewhere; 3.10 only warns.
+                        if len(stack) != 1 or index != flags_end:
+                            raise PatternError("global flags must be at the start of the pattern", index)
                         atom = None
-                        index = position + 1
+                        index = flags_end = position + 1
                         continue  # global flags
                     if closer != ":":
                         raise PatternError("unsupported group", index)
@@ -413,11 +441,18 @@ def check_pattern(pattern: str) -> None:
             inner = frame.choice or frame.alternation
             if inner:
                 stack[-1].choice = True
+            group = frame.done + frame.ways
+            stack[-1].ways *= group
+            if group > MAX_CHOICE_WAYS or stack[-1].ways > MAX_CHOICE_WAYS:
+                raise _choice_ways_error(index)
             atom = inner
             index += 1
             continue
         if char == "|":
-            stack[-1].alternation = True
+            frame = stack[-1]
+            frame.alternation = True
+            frame.done += frame.ways
+            frame.ways = 1
             atom = None
             index += 1
             continue
@@ -441,19 +476,87 @@ def check_pattern(pattern: str) -> None:
                         raise PatternError(
                             f"more than {MAX_VARIABLE_REPEATS} variable repetitions", index
                         )
+                elif maximum in (0, 1):
+                    stack[-1].ways *= 2  # an optional part: present or not (over-counts a k-way atom)
+                    if stack[-1].ways > MAX_CHOICE_WAYS:
+                        raise _choice_ways_error(index)
             atom = None
             continue
         atom = None if char in "^$" else False
         index += 1
     if len(stack) != 1:
         raise PatternError("unbalanced parenthesis", end)
+    if stack[0].done + stack[0].ways > MAX_CHOICE_WAYS:
+        raise _choice_ways_error(end)
+
+
+def _ambiguous_set(pattern: str) -> int | None:
+    """Position of a possible nested set (``[[``) or set operation (``--``, ``&&``, ``~~``, ``||``).
+
+    Python's regular-expression parser warns about these (FutureWarning: their
+    meaning may change).  This walks character sets the way that parser does,
+    so the answer does not depend on whether ``re`` has the pattern cached and
+    skipped parsing it.  ``None`` when there is none, or when a set is
+    unterminated (``re.compile`` reports that).
+    """
+    index = 0
+    end = len(pattern)
+    while index < end:
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+            continue
+        if pattern.startswith("(?#", index):  # a comment: its text is not parsed
+            index += 3
+            while index < end and pattern[index] != ")":
+                index += 2 if pattern[index] == "\\" else 1
+            index += 1
+            continue
+        if char != "[":
+            index += 1
+            continue
+        index += 1
+        if pattern.startswith("[", index):
+            return index  # a possible nested set
+        if pattern.startswith("^", index):
+            index += 1
+        items = 0  # set items read so far; a "]" before the first one is a literal
+        while True:
+            if index >= end:
+                return None
+            this = pattern[index]
+            if this == "]" and items:
+                index += 1
+                break
+            if this == "\\":
+                index += 2
+            else:
+                if items and this in "-&~|" and pattern.startswith(this, index + 1):
+                    return index  # a possible set operation
+                index += 1
+            if pattern.startswith("-", index):  # a range, or a literal "-" before "]"
+                index += 1
+                if index >= end:
+                    return None
+                that = pattern[index]
+                if that == "]":
+                    index += 1
+                    break
+                if that == "\\":
+                    index += 2
+                else:
+                    if that == "-":
+                        return index - 1  # a possible set difference
+                    index += 1
+            items += 1
+    return None
 
 
 def compile_pattern(pattern: str, *, ignore_case: bool = False) -> re.Pattern[str]:
     """Validate and compile a user pattern (see :func:`check_pattern`).
 
-    Syntax errors, and syntax Python warns about (such as a possible nested set
-    ``[[a]``), raise :class:`PatternError`.
+    Syntax errors, and syntax Python warns about as ambiguous (a possible nested
+    set ``[[a]`` or set operation ``[a--b]``), raise :class:`PatternError`.
     """
     if not isinstance(pattern, str):
         raise PatternError("the pattern must be a string")
@@ -461,18 +564,18 @@ def compile_pattern(pattern: str, *, ignore_case: bool = False) -> re.Pattern[st
         raise PatternError("the pattern is empty")
     if len(pattern) > MAX_PATTERN_LENGTH:
         raise PatternError(f"the pattern is longer than {MAX_PATTERN_LENGTH} characters")
+    position = _ambiguous_set(pattern)
+    if position is not None:
+        raise PatternError(
+            f"ambiguous regular expression: possible nested set or set operation at position {position}", position
+        )
     flags = re.IGNORECASE if ignore_case else 0
     try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            compiled = re.compile(pattern, flags)
+        compiled = re.compile(pattern, flags)
     except re.error as exc:
         raise PatternError(f"invalid regular expression: {exc.msg}", exc.pos) from None
     except (OverflowError, RecursionError, ValueError, TypeError) as exc:
         raise PatternError(f"invalid regular expression: {exc}") from None
-    if caught:
-        # e.g. "Possible nested set" (FutureWarning): syntax whose meaning is changing.
-        raise PatternError(f"ambiguous regular expression: {caught[0].message}")
     check_pattern(pattern)
     if compiled.flags & re.VERBOSE:
         raise PatternError("verbose mode is not supported")
@@ -560,15 +663,22 @@ class NameMatcher:
         *,
         should_stop: Callable[[], bool] | None = None,
     ) -> set[int]:
-        """Every node of ``names`` whose name matches."""
+        """Every node of ``names`` whose name matches.
+
+        ``should_stop`` is asked every :data:`_CHECK_INTERVAL` names and at
+        least every :data:`_POLL_SECONDS` (a pattern can be slow on long names).
+        """
         result: set[int] = set()
         alias_map = aliases or {}
         countdown = _CHECK_INTERVAL
+        last_poll = time.monotonic() if should_stop is not None else 0.0
         for node, name in names.items():
             if should_stop is not None:
                 countdown -= 1
-                if countdown <= 0:
+                now = time.monotonic()
+                if countdown <= 0 or now >= last_poll + _POLL_SECONDS:
                     countdown = _CHECK_INTERVAL
+                    last_poll = now
                     if should_stop():
                         raise SearchCancelled("matching was cancelled")
             if self.matches(name, alias_map.get(node, ())):
@@ -743,15 +853,35 @@ def _forms_of(node: int, name: object, aliases: Mapping[int, Sequence[str]]) -> 
     return [form for form in (name, *aliases.get(node, ())) if isinstance(form, str) and form]
 
 
+def _polled(items: Iterable[Any], should_stop: Callable[[], bool] | None) -> Iterable[Any]:
+    """``items``, asking ``should_stop`` every :data:`_CHECK_INTERVAL` items (``items`` itself without one)."""
+    if should_stop is None:
+        return items
+    return _polling(items, should_stop)
+
+
+def _polling(items: Iterable[Any], should_stop: Callable[[], bool]) -> Iterable[Any]:
+    for index, item in enumerate(items):
+        if index and index % _CHECK_INTERVAL == 0 and should_stop():
+            raise SearchCancelled("the function look-up was cancelled")
+        yield item
+
+
 def find_candidates(
-    query: str, names: Mapping[int, str], *, aliases: Mapping[int, Sequence[str]] | None = None
+    query: str,
+    names: Mapping[int, str],
+    *,
+    aliases: Mapping[int, Sequence[str]] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[int]:
     """The best-matching nodes for a user's function reference, sorted by address.
 
     In order of preference: an address with an explicit ``0x`` prefix; the exact
     name (or alias); the address without prefix; the base name; the name and
     then the base name ignoring case.  The first non-empty tier wins; later
-    tiers are only computed when the earlier ones are empty.
+    tiers are only computed when the earlier ones are empty.  Every scan of
+    ``names`` asks ``should_stop`` every :data:`_CHECK_INTERVAL` nodes and
+    raises :class:`SearchCancelled` when it says so.
     """
     if not isinstance(query, str):
         return []
@@ -762,52 +892,69 @@ def find_candidates(
     address = parse_address(text)
     if address is not None and text[:2].lower() == "0x" and address in names:
         return [address]
-    exact = [node for node, name in names.items() if text in _forms_of(node, name, alias_map)]
+    exact = [
+        node for node, name in _polled(names.items(), should_stop) if text in _forms_of(node, name, alias_map)
+    ]
     if exact:
         return sorted(exact)
     if address is not None and address in names:
         return [address]
     query_base = base_name(text)
     bases: dict[int, list[str]] = {
-        node: [base_name(form) for form in _forms_of(node, name, alias_map)] for node, name in names.items()
+        node: [base_name(form) for form in _forms_of(node, name, alias_map)]
+        for node, name in _polled(names.items(), should_stop)
     }
-    based = [node for node, forms in bases.items() if query_base in forms]
+    based = [node for node, forms in _polled(bases.items(), should_stop) if query_base in forms]
     if based:
         return sorted(based)
     folded_query = text.casefold()
     folded = [
         node
-        for node, name in names.items()
+        for node, name in _polled(names.items(), should_stop)
         if folded_query in (form.casefold() for form in _forms_of(node, name, alias_map))
     ]
     if folded:
         return sorted(folded)
     folded_base = query_base.casefold()
-    return sorted(node for node, forms in bases.items() if folded_base in (form.casefold() for form in forms))
+    return sorted(
+        node
+        for node, forms in _polled(bases.items(), should_stop)
+        if folded_base in (form.casefold() for form in forms)
+    )
 
 
 def resolve_function(
-    query: str, names: Mapping[int, str], *, aliases: Mapping[int, Sequence[str]] | None = None
+    query: str,
+    names: Mapping[int, str],
+    *,
+    aliases: Mapping[int, Sequence[str]] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> int:
     """Resolve a name or address typed by a user to exactly one node.
 
     Raises :class:`ResolveError`; for an ambiguous reference ``candidates``
     lists every equally good match, for an unknown one ``suggestions`` lists up
-    to ten nodes whose name contains the query (ignoring case).
+    to ten nodes whose name contains the query (ignoring case).  Raises
+    :class:`SearchCancelled` when ``should_stop`` (asked every
+    :data:`_CHECK_INTERVAL` nodes of each scan) says so.
     """
     if not isinstance(query, str) or not query.strip():
         raise ResolveError("no function was given", "" if not isinstance(query, str) else query)
     if len(query) > MAX_QUERY_LENGTH:
         raise ResolveError(f"the function reference is longer than {MAX_QUERY_LENGTH} characters", query[:64])
     text = query.strip()
-    candidates = find_candidates(text, names, aliases=aliases)
+    candidates = find_candidates(text, names, aliases=aliases, should_stop=should_stop)
     if len(candidates) == 1:
         return candidates[0]
     if candidates:
         raise ResolveError(f"{text!r} matches {len(candidates)} functions", text, tuple(candidates))
     needle = text.casefold()
     similar = sorted(
-        (node for node, name in names.items() if isinstance(name, str) and needle in name.casefold()),
+        (
+            node
+            for node, name in _polled(names.items(), should_stop)
+            if isinstance(name, str) and needle in name.casefold()
+        ),
         key=lambda node: (len(names[node]), names[node], node),
     )[:10]
     raise ResolveError(f"no function matches {text!r}", text, (), tuple(similar))

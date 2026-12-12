@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import time
+import types
+import warnings
 
 import pytest
 
@@ -149,6 +151,11 @@ UNSAFE_PATTERNS = [
     ("a{1001}", "repetition counts"),
     ("a{2,99999999}", "repetition counts"),
     ("(" * 40 + "a" + ")" * 40, "nested deeper"),
+    ("a?" * 13 + "a" * 13, "ways to match"),
+    ("(a|a)" * 13, "ways to match"),
+    ("a{0,1}" * 7 + "(?:b|c)?" * 3 + "x", "ways to match"),
+    ("(" + "|".join(["a?" * 11] * 3) + ")", "ways to match"),
+    ("|".join(["a?" * 11] * 3), "ways to match"),
 ]
 
 
@@ -170,6 +177,52 @@ def test_patterns_python_warns_about_are_rejected():
     for pattern in ("[[a]", "[a&&b]", "[a||b]", "[a~~b]"):
         with pytest.raises(PatternError, match="ambiguous regular expression"):
             compile_pattern(pattern)
+
+
+@pytest.mark.parametrize("pattern", ["[[a]", "[[a]x", "[a&&b]", "[a||b]", "[a~~b]", "[a--b]", "x[]--a]", "a(?i)b",
+                                     "(?:(?i)a)", "a|(?i)b"])
+def test_rejections_do_not_depend_on_the_regex_cache(pattern):
+    # re.compile caches compiled patterns and does not parse (or warn) a second time.
+    for _ in range(2):
+        with pytest.raises(PatternError):
+            compile_pattern(pattern)
+    with pytest.raises(PatternError):
+        compile_pattern(pattern, ignore_case=True)
+
+
+def test_compiling_leaves_the_warning_filters_alone():
+    before = list(warnings.filters)
+    for pattern in ("[[a]", "a+b", "[a-z_]", "(?i)recv"):
+        try:
+            compile_pattern(pattern)
+        except PatternError:
+            pass
+    assert warnings.filters == before
+
+
+@pytest.mark.parametrize("pattern", ["[a-z_]", "[^]x]", r"\[[a]", "[]a]", "[a-]", "[-a]", "[--a]", "[\\--a]",
+                                     "[||]", "[a\\-\\-b]", "(?#[[)x", "(?i)(?m)abc", "(?#c)(?i)abc", "[(?#]x"])
+def test_legitimate_sets_and_flags_still_compile(pattern):
+    compiled = compile_pattern(pattern)
+    assert compiled.pattern == pattern
+
+
+def test_global_flags_must_come_first():
+    with pytest.raises(PatternError, match="global flags must be at the start"):
+        check_pattern("a(?i)b")
+    with pytest.raises(PatternError, match="global flags must be at the start"):
+        check_pattern("(a(?i))")
+    check_pattern("(?i)(?#note)(?s)a")
+
+
+def test_sequences_of_choices_are_bounded():
+    compile_pattern("a?" * 12 + "a" * 12)  # exactly MAX_CHOICE_WAYS ways
+    compile_pattern("(str|wcs|mbs)n?(cpy|cat)")
+    compile_pattern("(" + "|".join(f"name{index}" for index in range(50)) + ")")
+    compile_pattern("|".join(f"name{index}" for index in range(50)))
+    assert matching.MAX_CHOICE_WAYS == 4096
+    with pytest.raises(PatternError, match=f"more than {matching.MAX_CHOICE_WAYS} ways"):
+        check_pattern("(a|b|c|d)" * 7)  # 4**7 ways
 
 
 @pytest.mark.parametrize("pattern", ["", "   ", None, 5, b"strcpy"])
@@ -295,6 +348,29 @@ def test_match_all_can_be_cancelled(monkeypatch):
         matcher.match_all(names, should_stop=lambda: True)
 
 
+def test_match_all_also_asks_to_stop_after_a_while(monkeypatch):
+    """A slow pattern on long names must not delay cancelling until thousands of names are done."""
+    ticks = []
+
+    def clock() -> float:
+        ticks.append(None)
+        return float(len(ticks))  # one second passes on every call
+
+    monkeypatch.setattr(matching, "time", types.SimpleNamespace(monotonic=clock))
+    names = {node: f"f{node}" for node in range(matching._CHECK_INTERVAL * 2)}
+    asked = []
+
+    def stop() -> bool:
+        asked.append(len(ticks))
+        return True
+
+    with pytest.raises(SearchCancelled):
+        NameMatcher.from_pattern("f.*").match_all(names, should_stop=stop)
+    assert asked and len(ticks) < matching._CHECK_INTERVAL  # it stopped long before 4096 names
+    assert NameMatcher.from_pattern("f1").match_all(names) == {1}  # no callback: no clock either
+    assert NameMatcher.from_pattern("f1").match_all(names, should_stop=lambda: False) == {1}
+
+
 # ----------------------------------------------------------------- resolving
 
 
@@ -385,6 +461,31 @@ def test_resolve_unknown_names_suggest_similar_ones():
 def test_resolve_rejects_empty_or_oversized_queries(query):
     with pytest.raises(ResolveError):
         resolve_function(query, RESOLVE_NAMES)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("query", ["nomatch", "MAIN7", "handler_x", "f7"])
+def test_function_look_ups_can_be_cancelled(query):
+    names = {node: f"f{node}" for node in range(matching._CHECK_INTERVAL + 10)}
+    names[1] = "main7"
+    names[2] = "_handler_x"
+    if query == "f7":
+        assert resolve_function(query, names, should_stop=lambda: False) == 7
+    with pytest.raises(SearchCancelled):
+        resolve_function(query, names, should_stop=lambda: True)
+    with pytest.raises(SearchCancelled):
+        find_candidates(query, names, should_stop=lambda: True)
+
+
+def test_function_look_ups_without_a_stop_callback_are_unchanged():
+    names = {node: f"f{node}" for node in range(matching._CHECK_INTERVAL + 10)}
+    names[1] = "main7"
+    for should_stop in (None, lambda: False):
+        assert resolve_function("MAIN7", names, should_stop=should_stop) == 1
+        assert find_candidates("f4100", names, should_stop=should_stop) == [4100]
+        with pytest.raises(ResolveError) as info:
+            resolve_function("nomatch", names, should_stop=should_stop)
+        assert info.value.candidates == () and info.value.suggestions == ()
+    assert resolve(" main ") == 0x401000  # the keyword is optional: existing callers are unaffected
 
 
 def test_find_candidates_edge_cases():

@@ -70,7 +70,7 @@ def test_types(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.0" == __version__
+    assert version == "1.0.1" == __version__
 
 
 def test_name(manifest):
@@ -85,7 +85,24 @@ def test_descriptions(manifest):
     description = manifest["description"]
     assert description == "Finds bounded call paths between functions"
     assert 0 < len(description) <= 50 and "\n" not in description
-    assert manifest["longdescription"] == ""  # the plugin manager then shows README.md
+
+
+def test_longdescription_is_shown_instead_of_the_readme(manifest):
+    """100+ characters: the Extension Manager shows it, so README.md's relative links never appear there."""
+    from call_paths.plugin import COMMANDS
+
+    long = manifest["longdescription"]
+    assert 100 <= len(long) < 4000
+    assert "## Features" in long and "## Usage" in long
+    assert "`Plugins > Call Paths`" in long and "`Settings > Call Paths`" in long
+    for _, name, _, _, _ in COMMANDS:
+        assert name.split("\\", 1)[1] in long, name
+    for target in re.findall(r"\]\(([^)]*)\)", long):
+        assert target.startswith("https://"), target  # relative links do not work in the Extension Manager
+    plain = long.lower().replace("breadth-first", "").replace("depth-first", "")  # algorithm names
+    claims = set(re.findall(r"[a-z]+", plain)) & {"first", "only", "best", "better", "faster", "fastest"}
+    assert not claims, claims  # no superiority claims
+    assert "\r" not in long and long == long.strip()
 
 
 def test_platforms_and_install_instructions(manifest):
@@ -93,6 +110,8 @@ def test_platforms_and_install_instructions(manifest):
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
     assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    for text in instructions.values():
+        assert text == "Install via the Extension Manager (Plugins > Manage Extensions)."
 
 
 def test_license_matches_license_file(manifest):
@@ -131,7 +150,13 @@ def test_repository_layout():
 
 def test_gitignore_entries():
     entries = set(_read(".gitignore").split())
-    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= entries
+    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage",
+            "htmlcov/"} <= entries
+
+
+def test_gitattributes_forces_lf():
+    with open(os.path.join(ROOT, ".gitattributes"), "rb") as handle:
+        assert handle.read() == b"* text=auto eol=lf\n"
 
 
 def test_pytest_configuration():
@@ -141,12 +166,99 @@ def test_pytest_configuration():
     assert 'addopts = "--import-mode=importlib -q"' in text
 
 
+def test_coverage_configuration():
+    text = _read("pyproject.toml")
+    assert "[tool.coverage.run]" in text and "branch = true" in text
+    assert 'include = ["call_paths/core/*"]' in text
+    assert "fail_under = 90" in text  # without it the CI coverage step enforces nothing
+
+
+def test_ci_matrix_and_release_workflow():
+    ci = _read(os.path.join(".github", "workflows", "ci.yml"))
+    for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
+        assert runner in ci, runner
+    for version in ("3.10", "3.11", "3.12", "3.13"):
+        assert f'"{version}"' in ci, version
+    assert "fail-fast: false" in ci
+    assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))
+
+
 def test_readme_mentions_every_command_and_no_unbacked_claims():
     from call_paths.plugin import COMMANDS
 
     readme = _read("README.md")
     for _, name, _, _, _ in COMMANDS:
-        label = name.split("\\", 1)[1].rstrip(".")
+        label = name.split("\\", 1)[1]
         assert label in readme, label
+        assert f"Plugins > Call Paths > {label}" in readme, label
     for image in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme):
         assert image.startswith("https://"), image
+
+
+def test_readme_documents_every_setting():
+    from call_paths.plugin import SETTINGS
+
+    readme = _read("README.md")
+    for key, properties in SETTINGS:
+        assert f"`{key}`" in readme, key
+        assert properties["title"] in readme, properties["title"]
+
+
+def test_readme_has_no_attribution_wording():
+    readme = _read("README.md").lower()
+    for phrase in ("co-authored" + "-by", "generated " + "with", "anthro" + "pic", "clau" + "de"):
+        assert phrase not in readme, phrase
+
+
+PRIOR_ART = (
+    ("IDA Pro", "Hex-Rays", "commercial"),
+    ("alleycat", "devttys0", "MIT"),
+    ("codepaths", "epinna", "GPL-3.0"),
+    ("JARVIS", "carlosgprado", "no license stated"),
+    ("Mole", "Cyber-Defence Campus", "Apache-2.0"),
+    ("Binja-nxg", "Heersin", "MIT"),
+    ("Callgraph", "Josh Watson and Jordan Wiens", "MIT"),
+    ("Calltree", "Eric Biazo", "MIT"),
+    ("Ariadne", "Mark Griffin", "MIT"),
+    ("BNCallGraph", "borzacchiello", "no license stated"),
+    ("NetworkX", "NetworkX Developers", "BSD-3-Clause"),
+)
+
+
+def _section(readme: str, heading: str) -> str:
+    start = readme.index(f"\n## {heading}\n")
+    end = readme.find("\n## ", start + 1)
+    return readme[start:end if end != -1 else len(readme)]
+
+
+def test_readme_credits_prior_art_humbly():
+    readme = _read("README.md")
+    section = " ".join(_section(readme, "Prior art").split())
+    for name, author, license_name in PRIOR_ART:
+        assert f"[{name}]" in section, name
+        assert author in section and license_name in section, name
+    for phrase in (
+        "No code from these projects is used; this implementation follows the public descriptions of these "
+        "algorithms and the public Binary Ninja API documentation.",
+        "not affiliated with or endorsed by",
+        "Sincere thanks to their authors",
+        "Yen", "Tarjan",
+    ):
+        assert phrase in section, phrase
+    assert readme.index("\n## Prior art\n") < readme.index("\n## Development\n")
+    for target in re.findall(r"\]\(([^)]+)\)", section):
+        assert target.startswith("https://"), target
+
+
+def test_readme_makes_no_superiority_claims():
+    readme = " ".join(_read("README.md").lower().split())
+    for phrase in ("first tool", "first plugin", "first extension", "only tool", "only plugin", "only extension",
+                   "the best", "better than", "faster than", "superior", "unlike other", "state of the art"):
+        assert phrase not in readme, phrase
+
+
+def test_readme_license_section():
+    readme = _read("README.md")
+    section = _section(readme, "License")
+    assert "no third-party code or data" in section
+    assert readme.rstrip("\n").endswith("MIT, see [LICENSE](LICENSE).")

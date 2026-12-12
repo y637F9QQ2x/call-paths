@@ -38,6 +38,7 @@ from call_paths.core.errors import GraphError, LimitError, ParseError, PatternEr
 from call_paths.core.exporters import from_json, report_to_json
 from call_paths.core.graph import MAX_NODE_ID, CallGraph
 from call_paths.core.matching import (
+    MAX_CHOICE_WAYS,
     MAX_VARIABLE_REPEATS,
     base_name,
     compile_pattern,
@@ -221,6 +222,24 @@ def has_choice(items) -> bool:
     return False
 
 
+def choice_ways(items) -> int:
+    """Ways to match ``items`` through its choices: a sequence multiplies, a branch adds, ``?`` doubles."""
+    total = 1
+    for op, av in items:
+        if op == sre_constants.BRANCH:
+            total *= sum(choice_ways(branch) for branch in av[1])
+        elif is_repeat(op):
+            low, high, body = av
+            total *= choice_ways(body) * (2 if low != high and high == 1 else 1)
+        elif op == sre_constants.SUBPATTERN:
+            total *= choice_ways(av[-1])
+        elif op in (sre_constants.ASSERT, sre_constants.ASSERT_NOT):
+            total *= choice_ways(av[1])
+        elif op.name == "ATOMIC_GROUP":
+            total *= choice_ways(av)
+    return total
+
+
 def assert_safe_by_oracle(pattern: str) -> None:
     """Independent check of the safety rules on the standard library's parse tree."""
     tree = sre_parse.parse(pattern)
@@ -235,6 +254,38 @@ def assert_safe_by_oracle(pattern: str) -> None:
             if repeats and low != high:
                 variable += 1
     assert variable <= MAX_VARIABLE_REPEATS, pattern
+    assert choice_ways(tree) <= MAX_CHOICE_WAYS, f"too many ways through choices: {pattern!r}"
+
+
+def test_the_choice_oracle_counts_sequences_of_choices():
+    assert choice_ways(sre_parse.parse("a?" * 12)) == 4096
+    assert choice_ways(sre_parse.parse("(ab|cd)(ef|gh)?")) == 8
+    assert choice_ways(sre_parse.parse("(?:ab|cd)|e?")) == 4
+    for count in (12, 13):
+        pattern = "a?" * count + "a" * count
+        accepted = True
+        try:
+            compile_pattern(pattern)
+        except PatternError:
+            accepted = False
+        assert accepted == (choice_ways(sre_parse.parse(pattern)) <= MAX_CHOICE_WAYS)
+
+
+def test_fuzz_sequences_of_choices():
+    """Long sequences of optional parts and alternatives: whatever is accepted stays under the oracle's bound."""
+    rng = random.Random(SEED)
+    tokens = ["a?", "(a|b)", "(?:ab|a)?", "x", "[ab]?", "(c|d|e)", "|", "a{0,1}", "b{,1}?"]
+    accepted = rejected = 0
+    for _ in range(ITERATIONS):
+        pattern = "".join(rng.choice(tokens) for _ in range(rng.randint(1, 30)))
+        try:
+            compile_pattern(pattern)
+        except PatternError:
+            rejected += 1
+            continue
+        accepted += 1
+        assert_safe_by_oracle(pattern)
+    assert accepted and rejected
 
 
 def test_fuzz_compile_pattern():

@@ -1,17 +1,19 @@
 """Path searches and components: known-answer vectors, limits, edge cases, performance.
 
-Known answers come from textbooks and reference documentation:
+Every known answer here is for a small graph made up for these tests, worked
+out by hand from the definitions and checked again by a brute-force oracle in
+the test itself:
 
-* CLRS (Cormen et al., *Introduction to Algorithms*, 3rd ed.) Figure 22.3 (BFS
-  distances) and Figure 22.9 (strongly connected components);
-* the strongly-connected-components example graph of Wikipedia's "Strongly
-  connected component" article;
-* the NetworkX documentation examples of ``all_simple_paths`` (complete graph
-  K4, with and without a cutoff) and ``shortest_simple_paths`` (cycle C7);
-* closed-form counts: simple paths between two vertices of K_n are OEIS
-  A000522(n-2), monotone lattice paths across a k x k grid are the central
-  binomial coefficients C(2k, k) (OEIS A000984), and shortest paths between
-  antipodal vertices of the d-cube are d!.
+* breadth-first distances, the shortest path with the lowest addresses and the
+  number of equally short paths on a ten-edge undirected graph;
+* strongly connected components, their completion order (a reverse
+  topological order) and the recursive groups of a ten-node digraph;
+* simple paths of the complete digraph K5 (with and without a length limit) and
+  of an undirected cycle;
+* closed-form counts: simple paths between two vertices of K_n are the ordered
+  selections of inner vertices, sum of P(n-2, k); monotone lattice paths across
+  a k x k grid are C(2k, k); shortest paths between antipodal vertices of the
+  d-cube are d!.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from call_paths.core.algorithms import (
     search_k_shortest,
     search_simple_paths,
     shortest_path_lengths,
+    shortest_path_with_count,
     shortest_paths_from_sources,
     shortest_paths_to_targets,
     tarjan_scc,
@@ -61,38 +64,79 @@ def letters(nodes):
 
 
 # ------------------------------------------------------ known-answer vectors
+#
+# The graphs below were made up for these tests; each expected answer is worked
+# out by hand in the comments and checked once more by a brute-force oracle.
 
-CLRS_22_3 = "rs rv sw wt wx tx tu xu xy uy"
+
+def oracle_distances(graph: CallGraph, source: int) -> dict[int, int]:
+    """Distances by repeated relaxation (Bellman-Ford with unit weights)."""
+    distances = {source: 0}
+    for _ in graph.nodes():
+        for caller, callee in graph.edges():
+            if caller in distances and distances[caller] + 1 < distances.get(callee, len(graph.nodes()) + 1):
+                distances[callee] = distances[caller] + 1
+    return dict(sorted(distances.items()))
 
 
-def test_clrs_figure_22_3_bfs_distances():
-    names = "rstuvwxy"
-    index = {name: i for i, name in enumerate(names)}
-    graph = undirected((index[a], index[b]) for a, b in CLRS_22_3.split())
-    distances = shortest_path_lengths(graph, index["s"])
-    expected = {"s": 0, "r": 1, "w": 1, "t": 2, "x": 2, "v": 2, "u": 3, "y": 3}
+def oracle_simple_paths(graph: CallGraph, source: int, target: int) -> list[list[int]]:
+    """Every simple path, by trying every ordering of every subset of the other nodes."""
+    inner = [node for node in graph.nodes() if node not in (source, target)]
+    paths = []
+    for size in range(len(inner) + 1):
+        for middle in itertools.permutations(inner, size):
+            path = [source, *middle, target]
+            if all(graph.has_edge(a, b) for a, b in zip(path, path[1:])):
+                paths.append(path)
+    return sorted(paths, key=lambda path: (len(path), path))
+
+
+def oracle_reachable(graph: CallGraph, source: int) -> set[int]:
+    return set(oracle_distances(graph, source))
+
+
+# Undirected; letters are node ids a=0 ... i=8.  From a: b and c are one call away,
+# d (via b or c) and e (via c) two, f (via d or e) and g (via e) three, h four and
+# i five.  There are four shortest paths a -> i, all of five calls: abdfhi, acdfhi,
+# acefhi and aceghi; the one with the lowest addresses position by position is abdfhi.
+BFS_EDGES = "ab ac bd cd ce df ef eg fh gh hi"
+
+
+def test_bfs_distances_and_shortest_paths_on_a_hand_checked_graph():
+    names = "abcdefghi"
+    graph = undirected((names.index(a), names.index(b)) for a, b in BFS_EDGES.split())
+    expected = {"a": 0, "b": 1, "c": 1, "d": 2, "e": 2, "f": 3, "g": 3, "h": 4, "i": 5}
+    distances = shortest_path_lengths(graph, names.index("a"))
     assert {names[node]: d for node, d in distances.items()} == expected
-    path = bfs_shortest(graph, index["s"], index["y"])
-    assert len(path) - 1 == 3 and [names[n] for n in path] == ["s", "w", "x", "y"]
+    assert distances == oracle_distances(graph, names.index("a"))
+    path = bfs_shortest(graph, names.index("a"), names.index("i"))
+    assert "".join(names[node] for node in path) == "abdfhi"
+    path, count = shortest_path_with_count(graph, names.index("a"), names.index("i"))
+    assert "".join(names[node] for node in path) == "abdfhi" and count == 4
+    shortest = [p for p in oracle_simple_paths(graph, names.index("a"), names.index("i")) if len(p) == 6]
+    assert sorted("".join(names[node] for node in p) for p in shortest) == ["abdfhi", "acdfhi", "acefhi", "aceghi"]
+    assert path == shortest[0]
 
 
-CLRS_22_9 = "ab bc be bf cd cg dc dh ea ef fg gf gh hh"
+# Directed, a=0 ... k=10.  Cycles: a->b->c->a, d<->e, g->h->i->g, and f calls itself;
+# j and k are on no cycle.  Tarjan's search from a (callees in ascending order)
+# finishes f first, then de, then ghi (i's call to f is to a finished component),
+# then j, then abc; k, which nothing calls, is a root of its own and comes last.
+SCC_EDGES = "ab bc ca cd de ed ef ff bg gh hi ig if aj ka"
 
 
-def test_clrs_figure_22_9_strongly_connected_components():
-    components = tarjan_scc(lettered(CLRS_22_9))
-    assert [letters(c) for c in components] == ["h", "fg", "cd", "abe"]  # reverse topological order
-    groups = recursive_components(lettered(CLRS_22_9))
-    assert [letters(c) for c in groups] == ["abe", "cd", "fg", "h"]  # h calls itself
-
-
-WIKIPEDIA_SCC = "ab bc be bf cd cg dc dh ea ef fg gf hd hg"
-
-
-def test_wikipedia_strongly_connected_components():
-    components = tarjan_scc(lettered(WIKIPEDIA_SCC))
-    assert sorted(letters(c) for c in components) == ["abe", "cdh", "fg"]
-    assert [letters(c) for c in components] == ["fg", "cdh", "abe"]
+def test_strongly_connected_components_on_a_hand_checked_graph():
+    graph = lettered(SCC_EDGES)
+    components = tarjan_scc(graph)
+    assert [letters(c) for c in components] == ["f", "de", "ghi", "j", "abc", "k"]
+    reach = {node: oracle_reachable(graph, node) for node in graph.nodes()}
+    for index, component in enumerate(components):
+        for a in component:  # mutually reachable inside a component ...
+            assert all(b in reach[a] for b in component)
+            for later in components[index + 1:]:  # ... and never calling a later one (reverse topological order)
+                assert not any(b in reach[a] for b in later)
+    groups = recursive_components(graph)
+    assert [letters(c) for c in groups] == ["abc", "ghi", "de", "f"]  # largest first; f calls itself, j and k do not
 
 
 def complete(n: int) -> CallGraph:
@@ -103,25 +147,39 @@ def cycle(n: int) -> CallGraph:
     return undirected((i, (i + 1) % n) for i in range(n))
 
 
-def test_networkx_all_simple_paths_complete_graph_example():
-    paths = all_simple_paths(complete(4), 0, 3, 10, 100)
-    assert sorted(paths) == [[0, 1, 2, 3], [0, 1, 3], [0, 2, 1, 3], [0, 2, 3], [0, 3]]
-    assert all_simple_paths(complete(4), 0, 3, 2, 100) == [[0, 3], [0, 1, 3], [0, 2, 3]]
+def test_all_simple_paths_of_a_complete_graph():
+    # In the complete digraph K5 a simple path from 0 to 4 is 0, an ordered selection
+    # of the inner nodes 1, 2, 3, then 4: 1 + 3 + 6 + 6 = 16 paths, listed by length
+    # and then by addresses.  At most two calls leaves 04, 014, 024 and 034.
+    expected = sorted(
+        ([0, *inner, 4] for size in range(4) for inner in itertools.permutations([1, 2, 3], size)),
+        key=lambda path: (len(path), path),
+    )
+    assert len(expected) == 16 and expected == oracle_simple_paths(complete(5), 0, 4)
+    assert all_simple_paths(complete(5), 0, 4, 10, 100) == expected
+    assert all_simple_paths(complete(5), 0, 4, 2, 100) == [[0, 4], [0, 1, 4], [0, 2, 4], [0, 3, 4]]
 
 
-def test_networkx_shortest_simple_paths_cycle_example():
-    assert yen_k_shortest(cycle(7), 0, 3, 10) == [[0, 1, 2, 3], [0, 6, 5, 4, 3]]
+def test_k_shortest_paths_around_a_cycle():
+    # An undirected cycle of eight nodes has exactly two simple paths from 0 to 3:
+    # three calls one way round, five the other.
+    assert yen_k_shortest(cycle(8), 0, 3, 10) == [[0, 1, 2, 3], [0, 7, 6, 5, 4, 3]]
+    assert yen_k_shortest(cycle(8), 0, 3, 10) == oracle_simple_paths(cycle(8), 0, 3)
 
 
-A000522 = [1, 2, 5, 16, 65, 326]  # a(m) = sum_{k=0..m} m!/k!, m = 0..5
+def complete_graph_path_count(n: int) -> int:
+    """Simple paths between two nodes of K_n: ordered selections of k of the n - 2 inner nodes."""
+    return sum(math.perm(n - 2, k) for k in range(n - 1))
 
 
 @pytest.mark.parametrize("n", [2, 3, 4, 5, 6, 7])
-def test_simple_path_counts_in_complete_graphs_match_oeis_a000522(n):
+def test_simple_path_counts_in_complete_graphs_match_the_closed_form(n):
+    expected = complete_graph_path_count(n)
+    assert expected == [1, 2, 5, 16, 65, 326][n - 2]  # the formula, evaluated by hand
     result = search_simple_paths(complete(n), 0, n - 1, MAX_DEPTH, MAX_PATHS)
-    assert len(result.paths) == A000522[n - 2]
+    assert len(result.paths) == expected
     assert not result.truncated
-    assert len(yen_k_shortest(complete(n), 0, n - 1, MAX_K)) == A000522[n - 2]
+    assert len(yen_k_shortest(complete(n), 0, n - 1, MAX_K)) == expected
 
 
 def grid(k: int) -> CallGraph:
@@ -140,7 +198,7 @@ def grid(k: int) -> CallGraph:
 def test_lattice_path_counts_are_central_binomial_coefficients(k):
     graph = grid(k)
     goal = (k + 1) ** 2 - 1
-    expected = math.comb(2 * k, k)  # OEIS A000984
+    expected = math.comb(2 * k, k)  # choose which k of the 2k steps go down
     paths = all_simple_paths(graph, 0, goal, 2 * k, MAX_PATHS)
     assert len(paths) == expected and all(len(p) == 2 * k + 1 for p in paths)
     shortest = yen_k_shortest(graph, 0, goal, expected + 5)

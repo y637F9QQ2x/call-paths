@@ -8,7 +8,9 @@ order given.
 JSON documents (``"format": "call-paths"``, ``"version": 1``) store addresses
 as ``"0x..."`` strings so consumers with 53-bit numbers (JavaScript, older
 ``jq``) do not lose precision.  :func:`from_json` reads them back into a
-:class:`PathReport`; ``from_json(report_to_json(r)) == r`` for every report.
+:class:`PathReport`; ``from_json(report_to_json(r)) == r`` for every report
+whose document fits the reader's caps (:data:`MAX_JSON_CHARS` and the item
+caps).
 """
 
 from __future__ import annotations
@@ -63,8 +65,8 @@ MAX_DOC_PATH_NODES = 4096
 MAX_DOC_COMPONENT_NODES = 1_000_000
 MAX_DOC_NAMES = 2_000_000
 MAX_DOC_TOTAL_NODES = 5_000_000
-MAX_NAME_LENGTH = 8192
-MAX_TEXT_LENGTH = 4096
+MAX_NAME_LENGTH = MAX_JSON_CHARS  # the writer has no per-string cap; the document size still bounds it
+MAX_TEXT_LENGTH = MAX_JSON_CHARS  # the writer has no per-string cap; the document size still bounds it
 MAX_SUMMARY_ITEMS = 64
 MAX_NOTES = 64
 MAX_SITES_PER_EDGE = MAX_DOC_TOTAL_NODES  # the writer has no per-edge cap; the document total still bounds it
@@ -633,13 +635,21 @@ def _path_word(report: PathReport) -> str:
 
 
 def _path_heading(
-    report: PathReport, number: int, path: Sequence[int], render: Callable[[int], str], escape: Callable[[str], str]
+    report: PathReport,
+    number: int,
+    path: Sequence[int],
+    render: Callable[[int], str],
+    escape: Callable[[str], str],
+    *,
+    dot: str = " \xb7 ",
+    arrow: str = "\u2192",
 ) -> str:
     """``Path 2 from entry point main \xb7 4 calls``: the heading of one path.
 
     The node a heading names is preceded by its role in the report when it has
     one (see :attr:`PathReport.roles`); ``escape`` makes that text safe for the
-    output format.
+    output format.  ``dot`` and ``arrow`` are the heading's own punctuation, so
+    a format can choose them without touching the names.
     """
     calls = _plural(len(path) - 1, "call")
 
@@ -648,12 +658,12 @@ def _path_heading(
         return f"{escape(role)} {render(node)}" if role else render(node)
 
     if report.label_by == "cycle":
-        return f"Cycle {number} \xb7 {calls}"
+        return f"Cycle {number}{dot}{calls}"
     if report.label_by == "end":
-        return f"Path {number} \u2192 {named(path[-1])} \xb7 {calls}"
+        return f"Path {number} {arrow} {named(path[-1])}{dot}{calls}"
     if report.label_by == "start":
-        return f"Path {number} from {named(path[0])} \xb7 {calls}"
-    return f"Path {number} \xb7 {calls}"
+        return f"Path {number} from {named(path[0])}{dot}{calls}"
+    return f"Path {number}{dot}{calls}"
 
 
 def _connection_heading(report: PathReport, item: Connection, render: Callable[[int], str]) -> str:
@@ -826,8 +836,7 @@ def report_to_text(report: PathReport) -> str:
         heading = _plural(len(report.paths), _path_word(report))
         out.extend(["", heading, "-" * len(heading)])
         for number, path in enumerate(report.paths, 1):
-            line = _path_heading(report, number, path, short, _plain).replace(" \xb7 ", " (").replace("\u2192", "->")
-            out.append(line + "):")
+            out.append(_path_heading(report, number, path, short, _plain, dot=" (", arrow="->") + "):")
             for position, node in enumerate(path):
                 if position == 0:
                     out.append(f"  {_text_node(node, report)}")

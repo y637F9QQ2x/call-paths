@@ -26,7 +26,8 @@ one), the snapshot is from then on also checked against the current names,
 and reports say that changed calls need a rebuild.
 
 Writing: results are shown as Markdown reports (with links that navigate the
-view) and optionally as flow graphs.
+view) and optionally as flow graphs.  :func:`render_report` is pure and runs
+on a worker thread; only :func:`present_report` needs the UI thread.
 """
 
 from __future__ import annotations
@@ -62,8 +63,10 @@ __all__ = [
     "image_info",
     "invalidate",
     "link_for",
+    "present_report",
     "referenced_addresses",
     "referenced_function",
+    "render_report",
     "session_key",
     "show_graph",
     "show_report",
@@ -82,6 +85,7 @@ SNAPSHOT_CACHE_SIZE = 2
 LINK_PREFIX = "binaryninja://?expr="
 _PROGRESS_EVERY = 256
 _CANCEL_EVERY = 32
+_SITE_CANCEL_EVERY = 256
 _ANALYSIS_POLL_SECONDS = 0.5
 
 _IMPORT_SYMBOLS = ("ImportAddressSymbol", "ImportedFunctionSymbol", "ExternalSymbol", "ImportedDataSymbol")
@@ -558,7 +562,9 @@ def build_snapshot(
         unresolved: list[int] = []
         callees: set[int] = set()
         read = 0
-        for reference in references:
+        for site_index, reference in enumerate(references):
+            if site_index and site_index % _SITE_CANCEL_EVERY == 0:
+                _check(should_stop)  # one function can have thousands of call sites
             try:
                 site = _address(reference.address)
                 targets = list(bv.get_callees(site, func, reference.arch)) if site is not None else None
@@ -1089,18 +1095,30 @@ def edge_kinds_for(
 # ------------------------------------------------------------------ showing
 
 
-def show_report(bv: Any, report: PathReport, *, footer: str = "") -> None:
-    """Show ``report`` as Markdown (plain text on the command line); ``footer`` is appended to the Markdown."""
+def render_report(report: PathReport, *, footer: str = "") -> tuple[str, str, str]:
+    """``(title, markdown, plaintext)`` of ``report``; ``footer`` is appended to the Markdown.
+
+    Pure Python and possibly slow for large reports, so callers run it on a
+    worker thread and pass the result to :func:`present_report`.
+    """
     markdown = report_to_markdown(report, link=link_for)
     if footer:
         markdown += f"\n---\n\n{footer}\n"
-    plaintext = report_to_text(report)
-    title = report.title or "Call Paths"
+    return report.title or "Call Paths", markdown, report_to_text(report)
+
+
+def present_report(bv: Any, title: str, markdown: str, plaintext: str) -> None:
+    """Show an already rendered report (plain text on the command line); a UI call only."""
     show = getattr(bv, "show_markdown_report", None)
     if callable(show):
         show(title, markdown, plaintext)
     else:
         bn.show_markdown_report(title, markdown, plaintext)
+
+
+def show_report(bv: Any, report: PathReport, *, footer: str = "") -> None:
+    """Show ``report`` as Markdown (plain text on the command line); ``footer`` is appended to the Markdown."""
+    present_report(bv, *render_report(report, footer=footer))
 
 
 def _color(name: str) -> Any:

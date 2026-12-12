@@ -292,7 +292,6 @@ BAD_DOCUMENTS = [
     (_document(names=[]), "names: expected an object"),
     (_document(names={"main": "x"}), "expected an address"),
     (_document(names={"0x1": 5}), "expected a string"),
-    (_document(names={"0x1": "x" * 9000}), "longer than"),
     (_document(title=5), "title: expected a string"),
     (_document(summary=[["a"]]), "expected a \\[key, value\\] pair"),
     (_document(summary="x"), "summary: expected a list"),
@@ -347,6 +346,30 @@ def test_json_reader_size_caps(monkeypatch):
     monkeypatch.setattr(exporters, "MAX_DOC_NAMES", 1)
     with pytest.raises(ParseError, match="names: more than 1 entries"):
         from_json(_document(names={"0x1": "a", "0x2": "b"}))
+    monkeypatch.setattr(exporters, "MAX_NAME_LENGTH", 8)
+    with pytest.raises(ParseError, match="longer than 8 characters"):
+        from_json(_document(names={"0x1": "x" * 9}))
+    from_json(_document(names={"0x1": "x" * 8}))
+    monkeypatch.setattr(exporters, "MAX_TEXT_LENGTH", 8)
+    with pytest.raises(ParseError, match="title: longer than 8 characters"):
+        from_json(_document(title="t" * 9))
+    with pytest.raises(ParseError, match=r"summary\[0\]\[1\]: longer than 8 characters"):
+        from_json(_document(summary=[["k", "v" * 9]]))
+    with pytest.raises(ParseError, match=r"notes\[0\]: longer than 8 characters"):
+        from_json(_document(notes=["n" * 9]))
+
+
+def test_long_names_titles_and_summaries_round_trip():
+    """The writer has no per-string cap, so the reader must accept whatever fits in a document."""
+    report = PathReport(
+        title="Call paths: " + "t" * 10_000,
+        paths=((0x401000, 0x401200),),
+        names={0x401000: "n" * 20_000, 0x401200: "handle_client"},
+        summary=(("Avoiding", "; ".join(f"avoided_function_{index} @ {0x401000 + index:#x}" for index in range(256))),),
+        notes=("a note " * 1000,),
+    )
+    assert len(report.summary[0][1]) > 6000
+    assert from_json(report_to_json(report)) == report
 
 
 def test_json_nesting_check_ignores_brackets_inside_strings():
@@ -446,6 +469,22 @@ def test_text_rendering_of_paths():
         "  -> handle_client @ 0x401200  [called at 0x401020]\n"
         "  -> log_msg @ 0x401700  [called at 0x1, 0x2, 0x3 (+2 more)]\n"
     )
+
+
+@pytest.mark.parametrize("label_by, heading", [
+    ("end", "Path 1 -> a \xb7 b→c (1 call):"),
+    ("start", "Path 1 from entry point a \xb7 b→c (1 call):"),
+])
+def test_text_headings_keep_names_verbatim(label_by, heading):
+    """Only the heading's own punctuation becomes ASCII; a name with ' \xb7 ' or an arrow stays as it is."""
+    name = "a \xb7 b→c"
+    report = PathReport(title="t", paths=((1, 2),), names={1: name, 2: name}, label_by=label_by,
+                        roles={1: "entry point"} if label_by == "start" else {})
+    text = report_to_text(report)
+    assert heading in text.splitlines()
+    markdown = report_to_markdown(report)
+    assert ("### Path 1 → a \xb7 b→c \xb7 1 call" if label_by == "end"
+            else "### Path 1 from entry point a \xb7 b→c \xb7 1 call") in markdown
 
 
 def test_text_connections_components_and_empty_reports():
