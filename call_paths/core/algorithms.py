@@ -299,15 +299,14 @@ def shortest_path_with_count(
     :data:`PATH_COUNT_CAP`; a count above 1 means other, equally short paths
     exist.
     """
-    path = bfs_shortest(graph, src, dst, max_depth, avoid=avoid, should_stop=should_stop)
+    blocked = _avoid_set(avoid, check_node(src, "src"), check_node(dst, "dst"))  # consume ``avoid`` once
+    path = bfs_shortest(graph, src, dst, max_depth, avoid=blocked, should_stop=should_stop)
     if path is None:
         return None, 0
     if len(path) == 1:
         return path, 1
     source, target = path[0], path[-1]
-    on_path = _shortest_layers(
-        graph, source, target, _depth(max_depth), _avoid_set(avoid, source, target), _Stopper(should_stop)
-    )
+    on_path = _shortest_layers(graph, source, target, _depth(max_depth), blocked, _Stopper(should_stop))
     assert on_path is not None
     pred = graph._adjacency(reverse=True)
     ways = {source: 1}
@@ -994,11 +993,12 @@ def _meet(
     buckets: dict[int, list[int]] = {}
     for node in sorted(down):
         buckets.setdefault(down[node], []).append(node)
+    levels = sorted(buckets)  # the bucket keys as a heap: O(log L) per level, not a min() scan
     settled: set[int] = set()
     pending = len(targets)
     successors = graph.successors
-    while buckets and pending:
-        level = min(buckets)
+    while levels and pending:
+        level = heapq.heappop(levels)
         for node in buckets.pop(level):
             if node in settled or label[node] != level:
                 continue
@@ -1018,7 +1018,11 @@ def _meet(
                 if current is None or current > following:
                     label[callee] = following
                     via[callee] = node
-                    buckets.setdefault(following, []).append(callee)
+                    bucket = buckets.get(following)
+                    if bucket is None:
+                        buckets[following] = bucket = []
+                        heapq.heappush(levels, following)
+                    bucket.append(callee)
 
     legs = []
     for target in sorted(targets):

@@ -193,7 +193,10 @@ branches, so `a?a?a?...aaa` with 13 or more `a?` is rejected); counts above
 1000; groups nested deeper than 32 levels; syntax Python warns about as
 ambiguous (a possible nested set such as `[[a]` or a set operation such as
 `[a--b]`). Names longer than 1024 characters are never matched against a
-regular expression (presets have no such limit). These rules reject the
+regular expression (presets have no such limit), and a pattern with three
+variable repetitions (for example `\w+_\w+_\w+`) skips names longer than 256
+characters, since its matching time grows with the cube of the name length
+(the base name of such a name is still tried). These rules reject the
 pattern shapes that make Python's backtracking engine take exponential time;
 a pattern with several unbounded wildcards can still be slow (polynomially)
 on very long names, and a search that matches names stays cancellable while

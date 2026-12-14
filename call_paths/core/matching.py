@@ -11,7 +11,9 @@ backtracking engine take exponential time (nested or quantified repetition,
 quantified alternation, long sequences of optional parts and alternatives,
 back-references) are rejected with :class:`PatternError`.  Names longer than
 :data:`MAX_MATCH_NAME_LENGTH` characters are never matched against a regular
-expression.
+expression, and a pattern with :data:`MAX_VARIABLE_REPEATS` variable
+repetitions (whose worst case grows with the cube of the name length) skips
+names longer than :data:`MAX_CUBIC_MATCH_NAME_LENGTH` characters.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ __all__ = [
     "earlier_same_name",
     "split_references",
     "MAX_CHOICE_WAYS",
+    "MAX_CUBIC_MATCH_NAME_LENGTH",
     "MAX_GROUP_DEPTH",
     "MAX_MATCH_NAME_LENGTH",
     "MAX_PATTERN_LENGTH",
@@ -63,6 +66,13 @@ MAX_REPEAT_BOUND = 1000
 """Largest accepted ``{m,n}`` count."""
 MAX_VARIABLE_REPEATS = 3
 """Most variable repetitions (``*``, ``+``, ``{m,n}``) one pattern may contain."""
+MAX_CUBIC_MATCH_NAME_LENGTH = 256
+"""Longest name matched by a pattern with :data:`MAX_VARIABLE_REPEATS` (three or more) variable repetitions.
+
+Three overlapping repetitions (such as ``a*a*a*b``) backtrack in time cubic in
+the name length, about a second per 1024-character name with the GIL held; this
+cap bounds one match to a few milliseconds.  Base names are still tried.
+"""
 MAX_CHOICE_WAYS = 4096
 """Most ways a pattern's optional parts (``?``) and alternatives (``|``) may combine to match.
 
@@ -344,6 +354,11 @@ def check_pattern(pattern: str) -> None:
     repetition counts above :data:`MAX_REPEAT_BOUND`; groups nested deeper than
     :data:`MAX_GROUP_DEPTH`.  Syntax errors are left to :func:`compile_pattern`.
     """
+    _variable_repeats(pattern)
+
+
+def _variable_repeats(pattern: str) -> int:
+    """Check ``pattern`` as :func:`check_pattern` does and return its number of variable repetitions."""
     if not isinstance(pattern, str):
         raise PatternError("the pattern must be a string")
     if len(pattern) > MAX_PATTERN_LENGTH:
@@ -488,6 +503,7 @@ def check_pattern(pattern: str) -> None:
         raise PatternError("unbalanced parenthesis", end)
     if stack[0].done + stack[0].ways > MAX_CHOICE_WAYS:
         raise _choice_ways_error(end)
+    return variable
 
 
 def _ambiguous_set(pattern: str) -> int | None:
@@ -599,7 +615,7 @@ def _name_forms(name: object, aliases: Sequence[str]) -> list[str]:
 class NameMatcher:
     """A compiled source/sink definition: a regular expression or a name list."""
 
-    __slots__ = ("_regex", "_literals", "_ignore_case", "description")
+    __slots__ = ("_regex", "_literals", "_ignore_case", "_max_length", "description")
 
     def __init__(
         self,
@@ -613,6 +629,14 @@ class NameMatcher:
             raise PatternError("a matcher needs exactly one of regex or literals")
         self._regex = regex
         self._ignore_case = bool(ignore_case)
+        self._max_length = MAX_MATCH_NAME_LENGTH
+        if regex is not None:
+            try:
+                cubic = _variable_repeats(regex.pattern) >= MAX_VARIABLE_REPEATS
+            except PatternError:  # an unchecked compiled pattern: assume the worst
+                cubic = True
+            if cubic:
+                self._max_length = MAX_CUBIC_MATCH_NAME_LENGTH
         if literals is not None:
             names = {item for item in literals if isinstance(item, str) and item}
             if self._ignore_case:
@@ -654,7 +678,8 @@ class NameMatcher:
             return any(form in self._literals for form in forms)
         assert self._regex is not None
         fullmatch = self._regex.fullmatch
-        return any(len(form) <= MAX_MATCH_NAME_LENGTH and fullmatch(form) is not None for form in forms)
+        limit = self._max_length
+        return any(len(form) <= limit and fullmatch(form) is not None for form in forms)
 
     def match_all(
         self,

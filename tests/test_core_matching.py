@@ -501,3 +501,19 @@ def test_engine_level_failures_become_pattern_errors():
         compile_pattern("a{99999999999}")
     with pytest.raises(PatternError):
         compile_pattern("(" * 450 + "a" + ")" * 450)  # deep enough to exhaust the regex parser
+
+
+def test_three_variable_repetitions_skip_names_above_the_cubic_cap():
+    # Three overlapping repetitions backtrack in cubic time: a 1024-character name held the GIL for about a second.
+    cap = matching.MAX_CUBIC_MATCH_NAME_LENGTH
+    assert cap < MAX_MATCH_NAME_LENGTH
+    names = {1: "x" * cap, 2: "x" * (cap + 1), 3: "a" * MAX_MATCH_NAME_LENGTH}
+    assert match_functions("x+y*z*", names) == {1}
+    assert match_functions("x+y*", names) == {1, 2}  # two repetitions keep the full length cap
+    assert match_functions("[a-z]+", names) == {1, 2, 3}
+    started = time.monotonic()
+    assert NameMatcher.from_pattern(r"\w*\w*\w*!").match_all({1: "a" * MAX_MATCH_NAME_LENGTH}) == set()
+    assert time.monotonic() - started < 30
+    unchecked = NameMatcher(regex=re.compile(r"(\w*)*!"))  # not validated: assume the worst
+    assert not unchecked.matches("a" * (cap + 1))
+    assert unchecked.matches("a" * 10 + "!")

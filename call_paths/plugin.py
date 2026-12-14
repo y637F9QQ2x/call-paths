@@ -1259,13 +1259,19 @@ def _run_connections(task: Any, bv: Any, query: MatchQuery, sink: int | None = N
                        if earlier_same_name(item.source_path, sources, snapshot.names, snapshot.aliases) is None]
     dropped = len(found) - len(connections)
     shown = connections[: query.count]
-    if query.per_group > 1:
+    capped = False
+    if query.per_group > 1 and shown:
         task.progress = f"{TITLE}: finding alternative connections"
-        shown = [
-            alternative
-            for first in shown
-            for alternative in _alternative_connections(snapshot, first, sources, sinks, query, group_by, avoid, stop)
-        ]
+        # Further connections share what is left of the report cap; every shown group keeps its first one.
+        room = MAX_REPORTED_PATHS - len(shown)
+        expanded = []
+        for first in shown:
+            wanted = min(query.per_group, 1 + room)
+            capped = capped or wanted < query.per_group
+            group = _alternative_connections(snapshot, first, sources, sinks, query, group_by, avoid, stop, wanted)
+            room -= len(group) - 1
+            expanded.extend(group)
+        shown = expanded
     notes = []
     if not sources:
         notes.append("No function matches the source definition." + _imports_hint(snapshot))
@@ -1283,6 +1289,11 @@ def _run_connections(task: Any, bv: Any, query: MatchQuery, sink: int | None = N
         )
     if len(connections) > query.count:
         notes.append(f"{len(connections)} connections exist; these are the {query.count} shortest.")
+    if capped:
+        notes.append(
+            f"A report lists at most {MAX_REPORTED_PATHS} connections, so some {group_by}s show fewer than "
+            f"{query.per_group} connections."
+        )
     if (query.source_preset or query.sink_preset) and not snapshot.include_imports:
         notes.append(_imports_hint(snapshot).strip())
     if sink is None:
@@ -1310,9 +1321,9 @@ def _run_connections(task: Any, bv: Any, query: MatchQuery, sink: int | None = N
 
 def _alternative_connections(
     snapshot: Snapshot, first: Any, sources: set[int], sinks: set[int], query: MatchQuery, group_by: str,
-    avoid: frozenset[int], stop: Callable[[], bool],
+    avoid: frozenset[int], stop: Callable[[], bool], wanted: int,
 ) -> list[Any]:
-    """``first`` and up to ``query.per_group - 1`` further connections for the same sink (or source).
+    """``first`` and up to ``wanted - 1`` further connections for the same sink (or source).
 
     Each further connection is the shortest one that avoids the connectors of
     the earlier ones, so it is a genuinely different route, not a longer
@@ -1320,7 +1331,7 @@ def _alternative_connections(
     """
     found = [first]
     blocked = set(avoid)
-    for _ in range(query.per_group - 1):
+    for _ in range(wanted - 1):
         blocked.add(found[-1].connector)
         if group_by == "sink":
             group_sources, group_sinks = sources - blocked, {first.sink} - blocked

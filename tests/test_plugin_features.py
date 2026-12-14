@@ -980,3 +980,20 @@ def test_an_invalid_start_choice_uses_the_default(program):
     bn.queue_answers("get_form_input", ["x", "", False, 10, 12])
     run("Paths From Entry Points To This Function...", view, program.function("visit_node"))
     assert "Start from: entry points and exported functions: 2 functions" in last_report()["plaintext"]
+
+
+def test_alternative_connections_stay_within_the_report_cap(program, monkeypatch):
+    program.view.add_call(program["main"], 0x401060, program["read_packet"])
+    program.view.add_call(program["main"], 0x401064, program["run_cmd"])
+    monkeypatch.setattr(plugin, "MAX_REPORTED_PATHS", 1)
+    bn.queue_answers("get_form_input", [SOURCE_NONE, "recv", SINK_NONE, "system", False, 1, 12, 3])
+    run("Sources To Sinks...", program.view)
+    report = plugin._last_report(program.view)
+    assert [c.connector for c in report.connections] == [program["main"]]  # 2 exist; the cap is 1
+    assert "A report lists at most 1 connections, so some sinks show fewer than 3 connections." in report.notes
+    monkeypatch.setattr(plugin, "MAX_REPORTED_PATHS", 2)
+    bn.queue_answers("get_form_input", [SOURCE_NONE, "recv", SINK_NONE, "system", False, 1, 12, 3])
+    run("Sources To Sinks...", program.view)
+    report = plugin._last_report(program.view)
+    assert [c.connector for c in report.connections] == [program["main"], program["handle_client"]]
+    assert "A report lists at most 2 connections, so some sinks show fewer than 3 connections." in report.notes

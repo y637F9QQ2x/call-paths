@@ -629,3 +629,23 @@ def test_lexicographic_order_of_yen_matches_itertools_on_complete_graph():
             every.append([0, *middle, 4])
     every.sort(key=lambda p: (len(p), p))
     assert yen_k_shortest(graph, 0, 4, 100) == every
+
+
+def test_shortest_path_with_count_consumes_a_one_shot_avoid_once():
+    graph = CallGraph([(0, 1), (1, 2), (0, 5), (5, 2)])
+    assert shortest_path_with_count(graph, 0, 2, avoid=[1]) == ([0, 5, 2], 1)
+    assert shortest_path_with_count(graph, 0, 2, avoid=iter([1])) == ([0, 5, 2], 1)
+    assert shortest_path_with_count(graph, 0, 2, avoid=(n for n in [5])) == ([0, 1, 2], 1)
+
+
+def test_find_connections_on_a_long_chain_without_a_depth_limit_is_not_quadratic():
+    # One Dial bucket per chain level: choosing the next level with min() over the buckets made this O(L^2),
+    # about two minutes for 100k levels.
+    length = 100_000
+    graph = CallGraph([(i, i + 1) for i in range(length)])
+    graph.add_edge(0, length + 5)
+    started = time.monotonic()
+    found = find_connections(graph, [length], [length + 5])
+    assert time.monotonic() - started < 30
+    assert len(found) == 1
+    assert found[0].connector == 0 and found[0].cost == length + 1
