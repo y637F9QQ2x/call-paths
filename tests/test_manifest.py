@@ -175,8 +175,9 @@ def test_coverage_configuration():
 
 def test_ci_matrix_and_release_workflow():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
-    for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
+    for runner in ("ubuntu-latest", "windows-latest"):
         assert runner in ci, runner
+    assert "macos" not in ci  # macOS runners are scarce; jobs get cancelled
     for version in ("3.10", "3.11", "3.12", "3.13"):
         assert f'"{version}"' in ci, version
     assert "fail-fast: false" in ci
