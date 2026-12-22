@@ -703,3 +703,72 @@ def test_tail_call_checks_are_capped(program):
     assert len(adapter.edge_kinds_for(view, snapshot, edges)) == 2
     assert adapter.edge_kinds_for(view, snapshot, edges, max_checks=1) == {edges[0]: "tail call"}
     assert adapter.edge_kinds_for(view, snapshot, edges, max_checks=0) == {}
+
+
+# ----------------------------------------------------------- limit reporting
+
+
+def test_reference_caps_are_counted_and_logged(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_CODE_REFS", 2)
+    monkeypatch.setattr(adapter, "MAX_DATA_REFS", 1)
+    view = small_view()
+    for start in (0x4000, 0x5000, 0x6000):
+        view.add_function(start, f"user_{start:x}")
+        view.add_code_ref(0x3000, start, start + 8)  # three functions take leaf's address: one over the cap
+    view.data_refs[0x2000] = [0x8000, 0x9000]  # two data items point at helper: one over the cap
+    snapshot = adapter.build_snapshot(view, include_references=True)
+    assert snapshot.capped_reference_targets == 2
+    # leaf's code references are helper's call and the three users; only the first two were read.
+    assert snapshot.reference_count == 1
+    text = adapter.reference_cap_text(snapshot)
+    assert text.startswith("The references of at least 2 functions were read only partially")
+    assert "at most 2 code and 1 data references each" in text
+    assert [message for message in bn.logged("warn") if "read only partially" in message] == [f"Call Paths: {text}"]
+
+
+def test_reference_lists_at_the_cap_are_not_reported(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_CODE_REFS", 4)
+    view = small_view()
+    for start in (0x4000, 0x5000, 0x6000):
+        view.add_function(start, f"user_{start:x}")
+        view.add_code_ref(0x3000, start, start + 8)  # with helper's call exactly the cap: nothing is left out
+    snapshot = adapter.build_snapshot(view, include_references=True)
+    assert snapshot.capped_reference_targets == 0 and snapshot.reference_count == 3
+    assert adapter.reference_cap_text(snapshot) == ""
+    assert not bn.logged("warn")
+
+
+def test_truncation_counts_the_functions_not_read_and_logs_it(program):
+    total = len(program.view.functions)
+    nodes = adapter.build_snapshot(program.view, max_nodes=5)
+    assert nodes.truncated and nodes.unread_functions == total - 5
+    text = adapter.truncation_text(nodes)
+    assert text.startswith("The call graph reached its size limit and is incomplete.")
+    assert "The limit is 5 nodes and " in text
+    assert f"The calls of at least {total - 5} functions were not read." in text
+    assert f"Call Paths: {text}" in bn.logged("warn")
+    edges = adapter.build_snapshot(program.view, max_edges=3)
+    assert edges.truncated and 1 <= edges.unread_functions <= total
+    assert f"The calls of at least {edges.unread_functions} function" in adapter.truncation_text(edges)
+    whole = adapter.build_snapshot(program.view)
+    assert not whole.truncated and whole.unread_functions == 0 and adapter.truncation_text(whole) == ""
+
+
+def test_truncation_while_reading_references_is_explained():
+    view = small_view()
+    view.add_function(0x4000, "a")
+    view.add_function(0x5000, "b")
+    view.add_code_ref(0x4000, 0x5000, 0x5004)
+    view.add_code_ref(0x5000, 0x4000, 0x4004)
+    snapshot = adapter.build_snapshot(view, include_references=True, max_edges=3)
+    assert snapshot.truncated and snapshot.unread_functions == 0  # every call was read; references were cut
+    assert adapter.truncation_text(snapshot).endswith("Some reference edges were not read.")
+    assert any("Some reference edges were not read." in message for message in bn.logged("warn"))
+
+
+def test_a_failing_log_does_not_break_the_build(program, monkeypatch):
+    def broken(text, logger=""):
+        raise RuntimeError("no log")
+
+    monkeypatch.setattr(bn, "log_warn", broken)
+    assert adapter.build_snapshot(program.view, max_nodes=5).truncated

@@ -65,11 +65,13 @@ __all__ = [
     "link_for",
     "present_report",
     "referenced_addresses",
+    "reference_cap_text",
     "referenced_function",
     "render_report",
     "session_key",
     "show_graph",
     "show_report",
+    "truncation_text",
     "wait_for_analysis",
 ]
 
@@ -524,6 +526,7 @@ def build_snapshot(
             graph.add_node(start)
         except LimitError:
             snapshot.truncated = True
+            snapshot.unread_functions = total - index
             break
         symbol = _function_symbol(func)
         display, aliases = _names_with_symbol(func, symbol)
@@ -601,6 +604,8 @@ def build_snapshot(
                     break
             if snapshot.truncated:
                 break
+        if snapshot.truncated and not snapshot.unread_functions:
+            snapshot.unread_functions = total - index  # this function was read only in part, the rest not at all
         if unresolved:
             snapshot.unresolved_sites[caller] = tuple(sorted(unresolved))
         if read == 1 and not unresolved and len(callees) == 1:
@@ -625,8 +630,45 @@ def build_snapshot(
         1 for node, kind in snapshot.kinds.items() if kind == KIND_IMPORT and node not in builder.starts
     )
     snapshot.analysis_state = analysis_status(bv) or status_before
+    _warn_about_limits(snapshot)
     _report_progress(progress, "Call Paths: call graph ready")
     return snapshot
+
+
+def truncation_text(snapshot: Snapshot) -> str:
+    """What the graph size limit left out of ``snapshot`` (``""`` when it was not reached)."""
+    if not snapshot.truncated:
+        return ""
+    graph = snapshot.graph
+    text = (f"The call graph reached its size limit and is incomplete. The limit is {graph.max_nodes} nodes and "
+            f"{graph.max_edges} edges.")
+    if snapshot.unread_functions:
+        count = snapshot.unread_functions
+        text += f" The calls of at least {count} function{'' if count == 1 else 's'} were not read."
+    elif snapshot.include_references:
+        text += " Some reference edges were not read."
+    return text
+
+
+def reference_cap_text(snapshot: Snapshot) -> str:
+    """Which reference lists were read only in part (``""`` when none was)."""
+    count = snapshot.capped_reference_targets
+    if not count:
+        return ""
+    return (
+        f"The references of at least {count} function{'' if count == 1 else 's'} were read only partially "
+        f"(at most {MAX_CODE_REFS} code and {MAX_DATA_REFS} data references each), so some reference edges "
+        "are missing."
+    )
+
+
+def _warn_about_limits(snapshot: Snapshot) -> None:
+    for text in (truncation_text(snapshot), reference_cap_text(snapshot)):
+        if text:
+            try:
+                bn.log_warn(f"Call Paths: {text}")
+            except Exception:
+                pass
 
 
 def _function_at(functions: list[tuple[int, Any]], start: int) -> Any:
@@ -640,11 +682,27 @@ def _function_at(functions: list[tuple[int, Any]], start: int) -> Any:
     return functions[low][1] if low < len(functions) and functions[low][0] == start else None
 
 
-def _reference_sources(bv: Any, target: int) -> Iterator[tuple[int, Any]]:
-    """``(site, function)`` for code that takes ``target``'s address, directly or through one data item."""
-    for reference in islice(bv.get_code_refs(target), MAX_CODE_REFS):
-        yield reference.address, reference.function
-    for data in islice(bv.get_data_refs(target), MAX_DATA_REFS):
+def _capped_list(items: Any, cap: int) -> tuple[list[Any], bool]:
+    """At most ``cap`` items of ``items`` and whether there were more (one extra item is read to tell)."""
+    taken = list(islice(items, cap + 1))
+    if len(taken) > cap:
+        return taken[:cap], True
+    return taken, False
+
+
+def _reference_sources(bv: Any, target: int) -> tuple[list[tuple[int, Any]], bool]:
+    """``(site, function)`` for code that takes ``target``'s address, directly or through one data item.
+
+    The second value is ``True`` when a reference list was longer than
+    :data:`MAX_CODE_REFS` or :data:`MAX_DATA_REFS`, so some sources were not read.
+    """
+    sources: list[tuple[int, Any]] = []
+    code_refs, capped = _capped_list(bv.get_code_refs(target), MAX_CODE_REFS)
+    for reference in code_refs:
+        sources.append((reference.address, reference.function))
+    data_refs, more = _capped_list(bv.get_data_refs(target), MAX_DATA_REFS)
+    capped = capped or more
+    for data in data_refs:
         holders = [data]
         try:
             variable = bv.get_data_var_at(data)
@@ -654,8 +712,11 @@ def _reference_sources(bv: Any, target: int) -> Iterator[tuple[int, Any]]:
         if holder is not None and holder != data:
             holders.append(holder)  # a table or vtable: code refers to its start
         for address in holders:
-            for reference in islice(bv.get_code_refs(address), MAX_CODE_REFS):
-                yield reference.address, reference.function
+            holder_refs, more = _capped_list(bv.get_code_refs(address), MAX_CODE_REFS)
+            capped = capped or more
+            for reference in holder_refs:
+                sources.append((reference.address, reference.function))
+    return sources, capped
 
 
 def _read_references(
@@ -672,10 +733,12 @@ def _read_references(
         if target not in snapshot.names:
             continue
         try:
-            sources = list(_reference_sources(builder.bv, target))
+            sources, capped = _reference_sources(builder.bv, target)
         except Exception:
             snapshot.error_count += 1
             continue
+        if capped:
+            snapshot.capped_reference_targets += 1
         for raw_site, func in sources:
             site = _address(raw_site)
             try:

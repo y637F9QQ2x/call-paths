@@ -681,17 +681,33 @@ class NameMatcher:
         limit = self._max_length
         return any(len(form) <= limit and fullmatch(form) is not None for form in forms)
 
+    @property
+    def name_length_limit(self) -> int | None:
+        """The longest name form a regular expression is run on, or ``None`` for a name list."""
+        return self._max_length if self._regex is not None else None
+
+    def skips(self, name: str, aliases: Sequence[str] = ()) -> bool:
+        """Whether a form of ``name`` (or of an alias) is too long to be checked against the pattern."""
+        if self._regex is None:
+            return False
+        limit = self._max_length
+        return any(len(form) > limit for form in _name_forms(name, aliases))
+
     def match_all(
         self,
         names: Mapping[int, str],
         aliases: Mapping[int, Sequence[str]] | None = None,
         *,
         should_stop: Callable[[], bool] | None = None,
+        skipped: set[int] | None = None,
     ) -> set[int]:
         """Every node of ``names`` whose name matches.
 
         ``should_stop`` is asked every :data:`_CHECK_INTERVAL` names and at
         least every :data:`_POLL_SECONDS` (a pattern can be slow on long names).
+        When ``skipped`` is given, every node that did not match and has a
+        name form longer than :attr:`name_length_limit` (so it was not fully
+        checked) is added to it.
         """
         result: set[int] = set()
         alias_map = aliases or {}
@@ -706,8 +722,11 @@ class NameMatcher:
                     last_poll = now
                     if should_stop():
                         raise SearchCancelled("matching was cancelled")
-            if self.matches(name, alias_map.get(node, ())):
+            node_aliases = alias_map.get(node, ())
+            if self.matches(name, node_aliases):
                 result.add(node)
+            elif skipped is not None and self.skips(name, node_aliases):
+                skipped.add(node)
         return result
 
 
@@ -738,10 +757,14 @@ class CombinedMatcher:
         aliases: Mapping[int, Sequence[str]] | None = None,
         *,
         should_stop: Callable[[], bool] | None = None,
+        skipped: set[int] | None = None,
     ) -> set[int]:
         result: set[int] = set()
+        unchecked: set[int] | None = set() if skipped is not None else None
         for item in self._matchers:
-            result |= item.match_all(names, aliases, should_stop=should_stop)
+            result |= item.match_all(names, aliases, should_stop=should_stop, skipped=unchecked)
+        if skipped is not None and unchecked:
+            skipped.update(unchecked - result)
         return result
 
 

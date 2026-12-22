@@ -319,7 +319,11 @@ class Snapshot:
     the import option) and ``analysis_state`` (non-empty when analysis was
     still running while the graph was read).  ``edge_kinds`` marks reference
     edges; ``thunks`` maps every detected thunk to its target and ``merged``
-    the thunks that were contracted into their targets.
+    the thunks that were contracted into their targets.  When ``truncated``,
+    ``unread_functions`` counts the functions whose calls were not read
+    because the graph reached its size limit; ``capped_reference_targets``
+    counts the functions whose references were read only partially because
+    there were more than the per-function reference cap.
     """
 
     graph: CallGraph
@@ -348,6 +352,8 @@ class Snapshot:
     watched: bool = False
     generation: int = 0
     name_digest: int = 0
+    unread_functions: int = 0
+    capped_reference_targets: int = 0
 
     def kind(self, node: int) -> str:
         return self.kinds.get(node, KIND_FUNCTION)

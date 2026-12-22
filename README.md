@@ -7,6 +7,13 @@ function is reached from the entry points; the dangerous calls reachable from
 a function; and functions that link an input API to a dangerous sink. Every
 search is bounded, cancellable and deterministic.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or copy
+(or clone) this repository into the Binary Ninja user plugin directory
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja. It needs Binary
+Ninja build 10601 or later with Python 3 and no other packages.
+
 ## Commands
 
 All commands are in the **Plugins > Call Paths** menu. The commands that act on
@@ -382,6 +389,12 @@ Binary Ninja objects; `plugin.py` registers settings and commands.
 python -m pytest tests/
 python -m coverage run -m pytest tests/ && python -m coverage report
 ```
+
+Opt-in environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `CALL_PATHS_PERF=1` | Also checks the wall-clock budgets of the scaling and fuzz tests (off by default, since shared CI runners are much slower; the tests still do their work and check their results). |
 
 What the tests cover:
 

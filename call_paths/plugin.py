@@ -46,6 +46,8 @@ from .core.errors import CallPathsError, PatternError, ResolveError, SearchCance
 from .core.exporters import report_to_dot, report_to_json, report_to_markdown
 from .core.image import IMAGE_EXECUTABLE, UNKNOWN_IMAGE, ImageInfo, global_symbols_are_exports
 from .core.matching import (
+    MAX_CUBIC_MATCH_NAME_LENGTH,
+    MAX_MATCH_NAME_LENGTH,
     PRESET_CATEGORIES,
     PRESETS,
     CombinedMatcher,
@@ -538,7 +540,9 @@ def _snapshot_notes(snapshot: Snapshot) -> list[str]:
     if snapshot.error_count:
         notes.append(f"{_plural(snapshot.error_count, 'function or call site')} could not be read.")
     if snapshot.truncated:
-        notes.append("The call graph reached its size limit and is incomplete.")
+        notes.append(adapter.truncation_text(snapshot))
+    if snapshot.capped_reference_targets:
+        notes.append(adapter.reference_cap_text(snapshot))
     return notes
 
 
@@ -729,6 +733,29 @@ def _split(text: str, role: str) -> list[str]:
         raise _UserError(f"{role}: {exc}") from None
 
 
+def _unchecked_note(what: str, count: int) -> str:
+    one = count == 1
+    return (
+        f"At least {_plural(count, 'function')} with {'a name' if one else 'names'} longer than "
+        f"{MAX_CUBIC_MATCH_NAME_LENGTH} or {MAX_MATCH_NAME_LENGTH} characters (the limit depends on the pattern) "
+        f"{'was' if one else 'were'} not fully checked against {what}."
+    )
+
+
+def _match_names(
+    matcher: NameMatcher | CombinedMatcher, snapshot: Snapshot, what: str, notes: list[str],
+    *, should_stop: Callable[[], bool] | None = None,
+) -> set[int]:
+    """The nodes ``matcher`` matches; names too long to check are logged at warn level and noted in ``notes``."""
+    skipped: set[int] = set()
+    matched = matcher.match_all(snapshot.names, snapshot.aliases, should_stop=should_stop, skipped=skipped)
+    if skipped:
+        note = _unchecked_note(what, len(skipped))
+        bn.log_warn(f"{TITLE}: {note}")
+        notes.append(note)
+    return matched
+
+
 def _avoid_nodes(
     bv: Any, snapshot: Snapshot, text: str, keep: Iterable[int], *, should_stop: Callable[[], bool] | None = None
 ) -> tuple[frozenset[int], str]:
@@ -745,9 +772,12 @@ def _avoid_nodes(
                 matcher = NameMatcher.from_pattern(entry[1:-1])
             except PatternError as exc:
                 raise _UserError(f"Avoid: {entry}: {exc}") from None
-            matched = matcher.match_all(snapshot.names, snapshot.aliases, should_stop=should_stop)
+            unchecked: list[str] = []
+            matched = _match_names(matcher, snapshot, f"the Avoid pattern {entry}", unchecked,
+                                   should_stop=should_stop)
             nodes |= matched
-            labels.append(f"{entry} ({_plural(len(matched), 'function')})")
+            extra = "".join(f"; {note.rstrip('.')}" for note in unchecked)
+            labels.append(f"{entry} ({_plural(len(matched), 'function')}{extra})")
             continue
         try:
             node = resolve_function(entry, snapshot.names, aliases=snapshot.aliases, should_stop=should_stop)
@@ -1132,7 +1162,8 @@ def _run_sinks_from(task: Any, bv: Any, start: int, query: MatchQuery) -> PathRe
     assert query.sinks is not None
     stop = _stopper(task)
     task.progress = f"{TITLE}: matching sinks"
-    sinks = query.sinks.match_all(snapshot.names, snapshot.aliases, should_stop=stop)
+    match_notes: list[str] = []
+    sinks = _match_names(query.sinks, snapshot, "the sink definition", match_notes, should_stop=stop)
     sinks.discard(source)
     avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {source}, should_stop=stop)
     matched = len(sinks)
@@ -1150,7 +1181,7 @@ def _run_sinks_from(task: Any, bv: Any, start: int, query: MatchQuery) -> PathRe
                      key=lambda path: (len(path), path[-1]))
     shown = ordered[: query.count]
     paths: list[tuple[int, ...]] = [tuple(path) for path in shown]
-    notes = []
+    notes = match_notes
     if query.per_sink > 1 and shown:
         paths = []
         budget = _step_limit()
@@ -1230,10 +1261,11 @@ def _run_connections(task: Any, bv: Any, query: MatchQuery, sink: int | None = N
     stop = _stopper(task)
     assert query.sources is not None
     task.progress = f"{TITLE}: matching functions"
-    sources = query.sources.match_all(snapshot.names, snapshot.aliases, should_stop=stop)
+    match_notes: list[str] = []
+    sources = _match_names(query.sources, snapshot, "the source definition", match_notes, should_stop=stop)
     if sink is None:
         assert query.sinks is not None
-        sinks = query.sinks.match_all(snapshot.names, snapshot.aliases, should_stop=stop)
+        sinks = _match_names(query.sinks, snapshot, "the sink definition", match_notes, should_stop=stop)
         group_by = "sink"
     else:
         target = _resolve(bv, snapshot, sink, "To")
@@ -1272,7 +1304,7 @@ def _run_connections(task: Any, bv: Any, query: MatchQuery, sink: int | None = N
             room -= len(group) - 1
             expanded.extend(group)
         shown = expanded
-    notes = []
+    notes = match_notes
     if not sources:
         notes.append("No function matches the source definition." + _imports_hint(snapshot))
     if not sinks - sources:
@@ -1354,8 +1386,9 @@ def _starting_points(bv: Any, snapshot: Snapshot, query: EntryQuery, stop: Calla
     graph = snapshot.graph
     if query.start == START_PATTERN:
         assert query.matcher is not None
-        matched = query.matcher.match_all(snapshot.names, snapshot.aliases, should_stop=stop)
-        return {node: ROLE_MATCHING for node in matched}, f"functions matching {query.pattern_label}", []
+        match_notes: list[str] = []
+        matched = _match_names(query.matcher, snapshot, "the pattern", match_notes, should_stop=stop)
+        return {node: ROLE_MATCHING for node in matched}, f"functions matching {query.pattern_label}", match_notes
     wants_exports = query.start in (START_ENTRY_POINTS, START_WITH_UNCALLED)
     exports = wants_exports and global_symbols_are_exports(query.image)
     roots = adapter.entry_points(bv, snapshot, exports=exports)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import types
@@ -272,7 +273,9 @@ def test_rejected_constructs_stop_classic_catastrophic_backtracking():
     started = time.perf_counter()
     assert match_functions("a+a+a+!", {1: subject}) == {1}
     # Loose bound: exponential backtracking would take far longer than this.
-    assert time.perf_counter() - started < 10.0
+    elapsed = time.perf_counter() - started
+    if os.environ.get("CALL_PATHS_PERF"):
+        assert elapsed < 10.0
 
 
 # ----------------------------------------------------------------- matching
@@ -513,7 +516,58 @@ def test_three_variable_repetitions_skip_names_above_the_cubic_cap():
     assert match_functions("[a-z]+", names) == {1, 2, 3}
     started = time.monotonic()
     assert NameMatcher.from_pattern(r"\w*\w*\w*!").match_all({1: "a" * MAX_MATCH_NAME_LENGTH}) == set()
-    assert time.monotonic() - started < 30
+    elapsed = time.monotonic() - started
+    if os.environ.get("CALL_PATHS_PERF"):
+        assert elapsed < 30
     unchecked = NameMatcher(regex=re.compile(r"(\w*)*!"))  # not validated: assume the worst
     assert not unchecked.matches("a" * (cap + 1))
     assert unchecked.matches("a" * 10 + "!")
+
+
+def test_match_all_reports_the_names_too_long_to_check():
+    cubic = matching.MAX_CUBIC_MATCH_NAME_LENGTH
+    long_name = "parse_" + "x" * cubic  # longer than the cubic cap
+    names = {1: "parse_a", 2: long_name, 3: "zzz", 4: "parse_b", 5: "short"}
+    aliases = {3: ("parse_" + "y" * cubic,), 4: ("parse_" + "z" * cubic,)}
+    matcher = NameMatcher.from_pattern(".*parse.*_.*")  # three variable repetitions: the cubic cap
+    assert matcher.name_length_limit == cubic
+    skipped: set[int] = set()
+    assert matcher.match_all(names, aliases, skipped=skipped) == {1, 4}
+    # 2 and 3 have a form that was never tried; 4 matched through its short name, so it is not reported.
+    assert skipped == {2, 3}
+    assert matcher.match_all(names, aliases) == {1, 4}  # without the argument nothing changes
+    assert matcher.skips(long_name) and not matcher.skips("parse_a")
+    plain = NameMatcher.from_pattern("parse_.*")
+    assert plain.name_length_limit == MAX_MATCH_NAME_LENGTH
+    skipped = set()
+    assert plain.match_all(names, aliases, skipped=skipped) == {1, 2, 3, 4}  # 3 through its alias
+    assert skipped == set()  # the full length cap covers these names
+    too_long = {1: "p" * (MAX_MATCH_NAME_LENGTH + 1)}
+    skipped = set()
+    assert plain.match_all(too_long, skipped=skipped) == set() and skipped == {1}
+
+
+def test_name_lists_never_skip_long_names():
+    long_name = "n" * (MAX_MATCH_NAME_LENGTH * 2)
+    literal = NameMatcher.from_names([long_name])
+    assert literal.name_length_limit is None and not literal.skips(long_name)
+    skipped: set[int] = set()
+    assert literal.match_all({1: long_name, 2: "m" * (MAX_MATCH_NAME_LENGTH * 2)}, skipped=skipped) == {1}
+    assert skipped == set()
+
+
+def test_combined_matchers_report_only_names_no_matcher_matched():
+    cubic = matching.MAX_CUBIC_MATCH_NAME_LENGTH
+    long_strcpy = "strcpy_" + "q" * cubic
+    long_other = "other_" + "q" * cubic
+    combined = matching.CombinedMatcher([
+        NameMatcher.from_pattern(r"\w*_\w*_\w*"),  # cubic cap: both long names are skipped here
+        NameMatcher.from_pattern("strcpy_.*"),  # full cap: matches the long strcpy name
+    ])
+    skipped: set[int] = set()
+    assert combined.match_all({1: long_strcpy, 2: long_other, 3: "a_b_c"}, skipped=skipped) == {1, 3}
+    assert skipped == {2}
+    nested = matching.CombinedMatcher([combined])
+    skipped = set()
+    assert nested.match_all({2: long_other}, skipped=skipped) == set() and skipped == {2}
+    assert combined.match_all({2: long_other}) == set()

@@ -997,3 +997,92 @@ def test_alternative_connections_stay_within_the_report_cap(program, monkeypatch
     report = plugin._last_report(program.view)
     assert [c.connector for c in report.connections] == [program["main"], program["handle_client"]]
     assert "A report lists at most 2 connections, so some sinks show fewer than 3 connections." in report.notes
+
+
+# ------------------------------------------------- names too long to match
+
+
+def long_name_view():
+    """``main`` calls a short and a very long ``parse_*`` function, then ``leaf``."""
+    view = bn.FakeBinaryView()
+    main = view.add_function(0x1000, "main")
+    view.add_function(0x2000, "parse_a")
+    view.add_function(0x3000, "parse_" + "x" * matching.MAX_CUBIC_MATCH_NAME_LENGTH)
+    leaf = view.add_function(0x4000, "leaf")
+    view.add_call(0x1000, 0x1004, 0x2000)
+    view.add_call(0x1000, 0x1008, 0x3000)
+    view.add_call(0x3000, 0x3004, 0x4000)
+    return view, main, leaf
+
+
+UNCHECKED = "At least 1 function with a name longer than 256 or 1024 characters"
+
+
+def unchecked_warnings() -> list[str]:
+    return [text for text in bn.logged("warn") if UNCHECKED in text]
+
+
+def test_sinks_report_names_too_long_to_match():
+    view, main, _ = long_name_view()
+    bn.queue_answers("get_form_input", [SINK_NONE, ".*parse.*_.*", False, 10, 12])  # three repetitions: cubic cap
+    run("Sinks Reachable From This Function...", view, main)
+    assert [path[-1] for path in plugin._last_report(view).paths] == [0x2000]
+    text = last_report()["plaintext"]
+    assert f"{UNCHECKED} (the limit depends on the pattern) was not fully checked against the sink definition." in text
+    assert unchecked_warnings() == [f"Call Paths: {UNCHECKED} (the limit depends on the pattern) was not fully "
+                                    "checked against the sink definition."]
+
+
+def test_short_patterns_check_every_name_and_add_no_note():
+    view, main, _ = long_name_view()
+    bn.queue_answers("get_form_input", [SINK_NONE, "parse_.*", False, 10, 12])  # the full 1024-character cap
+    run("Sinks Reachable From This Function...", view, main)
+    assert sorted(path[-1] for path in plugin._last_report(view).paths) == [0x2000, 0x3000]
+    assert "not fully checked" not in last_report()["plaintext"] and not unchecked_warnings()
+
+
+def test_connections_report_names_too_long_to_match():
+    view, _, _ = long_name_view()
+    bn.queue_answers("get_form_input", [SOURCE_NONE, ".*parse.*_.*", SINK_NONE, ".*parse.*_.*", False, 10, 12])
+    run("Sources To Sinks...", view)
+    text = last_report()["plaintext"]
+    assert "was not fully checked against the source definition." in text
+    assert "was not fully checked against the sink definition." in text
+    assert len(unchecked_warnings()) == 2
+
+
+def test_entry_pattern_and_avoid_pattern_report_names_too_long_to_match():
+    view, _, leaf = long_name_view()
+    bn.queue_answers("get_form_input", [plugin.START_PATTERN, ".*parse.*_.*", False, 10, 12])
+    run("Paths From Entry Points To This Function...", view, leaf)
+    assert "was not fully checked against the pattern." in last_report()["plaintext"]
+    bn.queue_answers("get_form_input", ["main", "leaf", plugin.MODE_ALL, 10, 12, "/.*parse.*_.*/"])
+    run("Paths Between Functions...", view)
+    text = last_report()["plaintext"]
+    assert "Avoiding: /.*parse.*_.*/ (1 function; At least 1 function with a name longer than" in text
+    assert "was not fully checked against the Avoid pattern /.*parse.*_.*/)" in text
+    assert len(plugin._last_report(view).paths) == 1  # the long-named function was not avoided
+    assert len(unchecked_warnings()) == 2
+
+
+def test_graph_limits_are_noted_in_reports(program, monkeypatch):
+    original = adapter.build_snapshot
+
+    def capped(bv, **kwargs):
+        kwargs["max_nodes"] = 5
+        return original(bv, **kwargs)
+
+    monkeypatch.setattr(adapter, "build_snapshot", capped)
+    run("Rebuild Call Graph", program.view)
+    message = bn.message_boxes[-1]["text"]
+    assert "The limit is 5 nodes and " in message and "The calls of at least " in message
+    assert any("The call graph reached its size limit" in text for text in bn.logged("warn"))
+
+
+def test_reference_caps_are_noted_in_reports(program, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_CODE_REFS", 1)
+    bn.Settings().set_bool(plugin.SETTING_INCLUDE_REFERENCES, True)
+    run("Rebuild Call Graph", program.view)
+    message = bn.message_boxes[-1]["text"]
+    assert "were read only partially (at most 1 code and 64 data references each)" in message
+    assert any("were read only partially" in text for text in bn.logged("warn"))
