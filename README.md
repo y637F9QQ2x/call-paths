@@ -20,8 +20,10 @@ All commands are in the **Plugins > Call Paths** menu. The commands that act on
 "this function" need a current function (they are greyed out otherwise) and
 are also in the right-click **Plugins** menu of a function; *Paths To The
 Function Referenced Here* needs the cursor on an instruction that calls or
-references a function. *Show Last Result as Graph* and *Export Last Result*
-are enabled once a search has run on the file.
+references a function, and *Paths To Functions Referencing Here* needs it on
+data (outside every function) that the code of some function references.
+*Show Last Result as Graph* and *Export Last Result* are enabled once a search
+has run on the file.
 
 | Command | What it does |
 | --- | --- |
@@ -30,6 +32,7 @@ are enabled once a search has run on the file.
 | Plugins > Call Paths > Paths To This Function... | The same, ending at the current function. |
 | Plugins > Call Paths > Paths From Entry Points To This Function... | The shortest call path from every entry point (optionally also every exported function, every function nobody calls, or functions matching a pattern) to the current function. See "Entry point searches". |
 | Plugins > Call Paths > Paths To The Function Referenced Here... | The same as *Paths Between Functions*, ending at the function called or referenced by the instruction at the cursor; *From* starts out as the current function. |
+| Plugins > Call Paths > Paths To Functions Referencing Here... | Asks for a starting function and lists the shortest call path from it to every function whose code references the data at the cursor (a string, a global, a table; the start of the data item containing the cursor is used), closest first. At most 256 code references are read; the report says when there were more. |
 | Plugins > Call Paths > Sinks Reachable From This Function... | The shortest call path (or the K shortest) from the current function to every function matching a sink definition. With a custom pattern this finds paths to any set of functions. |
 | Plugins > Call Paths > Sources Reaching This Function... | For every function matching a source definition, the shortest *connection* (see below) between it and the current function. |
 | Plugins > Call Paths > Sources To Sinks... | For every function matching a sink definition, the shortest connection to any function matching a source definition. |
@@ -168,15 +171,17 @@ The presets are curated lists of base names, not complete inventories. Each
 can be used whole or by category; the settings *Additional Input APIs* and
 *Additional Dangerous Sinks* add your own names to the whole preset.
 
-* **Input APIs** (129 names): files and standard input (65: `read`,
+* **Input APIs** (138 names): files and standard input (65: `read`,
   `fgets`, `scanf`, ... including glibc's `__isoc99_*`, `__isoc23_*` and
   `*_chk` variants, `ReadFile`, `MapViewOfFile`, `GetPrivateProfileStringW`);
   network (34: `recv`, `accept`, `getsockopt`, OpenSSL reads, `WSARecv`,
   `InternetReadFile`, `WinHttpReceiveResponse`, `URLDownloadToFileW`);
-  environment, command line and registry (14: `getenv`, `GetCommandLineW`,
-  `RegQueryValueExW`, `ZwQueryValueKey`, `RtlQueryRegistryValues`); IPC, user
-  interface and other processes (10); kernel data from user space (6:
-  `copy_from_user`, `get_user`, ...).
+  environment, command line and registry (18: `getenv`, `GetCommandLineW`,
+  `RegQueryValueExW`, `RegEnumValueW`, `ZwQueryValueKey`,
+  `NtQueryMultipleValueKey`, `RtlQueryRegistryValues`); IPC, user interface
+  and other processes (15: `ReadProcessMemory`, `NtReadVirtualMemory`,
+  `DeviceIoControl` and `NtDeviceIoControlFile` output buffers, ...); kernel
+  data from user space (6: `copy_from_user`, `get_user`, ...).
 * **Dangerous sinks** (148 names): string copy and concatenation (39:
   `strcpy`, `strcat`, `lstrcpyA`, `strncpy`, `*_chk`, ...); formatted output
   into buffers (18: `sprintf`, `snprintf`, `vsnprintf`, `wsprintfW`, ...);
@@ -257,7 +262,9 @@ it does.
 
 Reports draw tail calls as dotted (flow graph) or bold (DOT) edges and label
 them "tail call"; whether an edge is a tail call is read from the
-low-level IL of its call sites when the report is made.
+low-level IL of its call sites when the report is made, for at most 4096 call
+sites per report. Edges beyond that budget are shown as plain calls, and the
+report and the log say how many were not checked.
 
 ### Caching
 
@@ -323,6 +330,11 @@ All settings are under **Settings > Call Paths**.
   so); at most 16 functions to pass through.
 * Recursion report: the 500 largest groups. Incomplete call information: the
   50 most relevant records (see above).
+* Tail calls: looked up for at most 4096 call sites per report; further
+  edges are shown as calls and the report says how many.
+* References: at most 256 code and 64 data references per function for
+  *Include Address-Taken References*, and 256 code references for *Paths To
+  Functions Referencing Here*; reports say when a list was longer.
 * Flow graphs: results with at most 2000 functions are drawn; a larger one is
   not drawn (the log or a message says so) and can be exported as Graphviz
   DOT instead.

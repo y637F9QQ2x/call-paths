@@ -317,6 +317,17 @@ class MatchQuery:
 
 
 @dataclass(frozen=True)
+class ReferencingQuery:
+    """Paths from ``source`` to the functions whose code references the data at ``address``."""
+
+    source: str
+    address: int
+    count: int
+    depth: int
+    avoid: str = ""
+
+
+@dataclass(frozen=True)
 class EntryQuery:
     start: int
     matcher: Any
@@ -581,7 +592,14 @@ def _publish(bv: Any, report: PathReport) -> None:
         if too_large is not None:
             bn.log_info(f"{TITLE}: {too_large}")
         else:
-            _interact(lambda: adapter.show_graph(bv, report))
+            _present_graph(bv, report)
+
+
+def _present_graph(bv: Any, report: PathReport) -> None:
+    """Build the flow graph of ``report`` on the calling (worker) thread; only showing it runs on the UI thread."""
+    graph = adapter.build_flow_graph(report)
+    title = report.title or TITLE
+    _interact(lambda: adapter.present_graph(bv, title, graph))
 
 
 def _snapshot(task: Any, bv: Any) -> tuple[Snapshot, bool]:
@@ -611,6 +629,7 @@ def _build_report(
     summary: Iterable[tuple[str, str]],
     notes: Iterable[str],
     region: Mapping[int, int] | None = None,
+    should_stop: Callable[[], bool] | None = None,
     **content: Any,
 ) -> PathReport:
     """A report of ``content`` with the call-graph summary, notes, edge kinds and gaps added.
@@ -620,7 +639,8 @@ def _build_report(
     their incomplete calls are listed too.  Gaps are ordered by relevance:
     functions on the result first (in the order the result mentions them),
     then the region closest first, so the cap keeps the records most likely
-    to explain the result.
+    to explain the result.  ``should_stop`` is polled while tail calls are
+    looked up.
     """
     report = PathReport(
         title=title,
@@ -648,9 +668,13 @@ def _build_report(
             f"the {MAX_GAPS_SHOWN} listed are about the functions {which}."
         )
         gaps = gaps[:MAX_GAPS_SHOWN]
-    return dataclasses.replace(
-        report, notes=tuple(all_notes), edge_kinds=adapter.edge_kinds_for(bv, snapshot, report.edges()), gaps=gaps
-    )
+    unchecked: list[tuple[int, int]] = []
+    edge_kinds = adapter.edge_kinds_for(bv, snapshot, report.edges(), should_stop=should_stop, unchecked=unchecked)
+    budget_note = adapter.tail_call_budget_text(len(unchecked))
+    if budget_note:
+        bn.log_warn(f"{TITLE}: {budget_note}")
+        all_notes.append(budget_note)
+    return dataclasses.replace(report, notes=tuple(all_notes), edge_kinds=edge_kinds, gaps=gaps)
 
 
 def _containing_function(bv: Any, address: int) -> int | None:
@@ -961,6 +985,22 @@ def _ask_match_query(title: str, *, sources: bool, sinks: bool) -> MatchQuery:
     )
 
 
+def _ask_referencing_query(title: str, address: int) -> ReferencingQuery:
+    source_field = bn.TextLineField("From function (name or address)")
+    count_field = bn.IntegerField("Maximum number of results", _default_count())
+    depth_field = bn.IntegerField("Maximum calls per path", _default_depth())
+    avoid_field = bn.TextLineField(AVOID_LABEL)
+    if not bn.get_form_input([source_field, count_field, depth_field, avoid_field], title):
+        raise _Cancelled()
+    return ReferencingQuery(
+        source=_field_text(source_field, "From"),
+        address=address,
+        count=_field_int(count_field, "Maximum number of results", 1, MAX_REPORTED_PATHS, _default_count()),
+        depth=_field_int(depth_field, "Maximum calls per path", 1, MAX_DEPTH, _default_depth()),
+        avoid=_as_text(avoid_field.result).strip(),
+    )
+
+
 def _default_start(image: ImageInfo) -> int:
     """The 'Start from' choice offered first: entry points only in executables, with exports otherwise.
 
@@ -1150,7 +1190,7 @@ def _run_paths(task: Any, bv: Any, query: PathQuery) -> PathReport:
              else f"Call paths: {source_name} to {snapshot.names.get(target, hex(target))}")
     report = _build_report(
         bv, snapshot, reused, title=title, summary=summary, notes=notes, region=region,
-        paths=result.paths, label_by="cycle" if cycle else "",
+        paths=result.paths, label_by="cycle" if cycle else "", should_stop=stop,
     )
     _publish(bv, report)
     return report
@@ -1249,7 +1289,7 @@ def _run_sinks_from(task: Any, bv: Any, start: int, query: MatchQuery) -> PathRe
     region = {} if paths else _reachable(snapshot, source, query.depth, should_stop=stop)
     report = _build_report(
         bv, snapshot, reused, title=f"Sinks reachable from {snapshot.names.get(source, hex(source))}",
-        summary=summary, notes=notes, region=region, paths=tuple(paths), label_by="end",
+        summary=summary, notes=notes, region=region, paths=tuple(paths), label_by="end", should_stop=stop,
     )
     _publish(bv, report)
     return report
@@ -1345,7 +1385,7 @@ def _run_connections(task: Any, bv: Any, query: MatchQuery, sink: int | None = N
         summary.append(("Avoiding", avoid_label))
     report = _build_report(
         bv, snapshot, reused, title=title, summary=summary, notes=notes,
-        connections=tuple(shown), label_by="source" if sink is not None else "",
+        connections=tuple(shown), label_by="source" if sink is not None else "", should_stop=stop,
     )
     _publish(bv, report)
     return report
@@ -1462,6 +1502,62 @@ def _run_entry_paths(task: Any, bv: Any, end: int, query: EntryQuery) -> PathRep
     report = _build_report(
         bv, snapshot, reused, title=f"Paths from entry points to {snapshot.names.get(target, hex(target))}",
         summary=summary, notes=notes, region=region, paths=tuple(shown), label_by="start", roles=roles,
+        should_stop=stop,
+    )
+    _publish(bv, report)
+    return report
+
+
+def _run_referencing_paths(task: Any, bv: Any, query: ReferencingQuery) -> PathReport:
+    """The shortest call path from ``query.source`` to each function whose code references ``query.address``."""
+    snapshot, reused = _snapshot(task, bv)
+    stop = _stopper(task)
+    source = _resolve(bv, snapshot, query.source, "From", should_stop=stop)
+    task.progress = f"{TITLE}: reading references"
+    where = f"{query.address:#x}"
+    starts, capped = adapter.referencing_functions(bv, query.address)
+    targets = {snapshot.canonical(start) for start in starts if snapshot.graph.has_node(snapshot.canonical(start))}
+    avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {source}, should_stop=stop)
+    in_graph = len(targets)
+    targets -= avoid
+    task.progress = f"{TITLE}: searching paths"
+    found = shortest_paths_to_targets(snapshot.graph, source, targets, query.depth, avoid=avoid, should_stop=stop)
+    ordered = sorted(found.values(), key=lambda path: (len(path), path[-1]))
+    shown = [tuple(path) for path in ordered[: query.count]]
+    notes: list[str] = []
+    if capped:
+        note = (
+            f"The code references to {where} were read only partially (at most {adapter.MAX_CODE_REFS}), so "
+            "some functions referencing it may be missing."
+        )
+        bn.log_warn(f"{TITLE}: {note}")
+        notes.append(note)
+    if not starts:
+        notes.append(f"No function's code references {where}.")
+    elif not in_graph:
+        notes.append(f"None of the {_plural(len(starts), 'function')} referencing {where} is in the call graph.")
+    elif not targets:
+        notes.append(f"Every function referencing {where} ({in_graph}) is avoided.")
+    elif not ordered:
+        notes.append(
+            f"None of the {_plural(len(targets), 'function')} referencing {where} is reachable within "
+            f"{_plural(query.depth, 'call')}."
+        )
+    if len(ordered) > query.count:
+        notes.append(
+            f"{len(ordered)} functions referencing {where} are reachable; these are the {query.count} closest."
+        )
+    summary = [
+        ("From", snapshot.label(source)),
+        ("Referencing", f"{where}: {_plural(len(targets), 'function')}"),
+        ("Search", f"shortest path to each referencing function, at most {_plural(query.depth, 'call')}"),
+    ]
+    if avoid_label:
+        summary.append(("Avoiding", avoid_label))
+    region = {} if shown else _reachable(snapshot, source, query.depth, should_stop=stop)
+    report = _build_report(
+        bv, snapshot, reused, title=f"Paths to functions referencing {where}", summary=summary, notes=notes,
+        region=region, paths=tuple(shown), label_by="end", should_stop=stop,
     )
     _publish(bv, report)
     return report
@@ -1486,6 +1582,7 @@ def _run_recursion(task: Any, bv: Any) -> PathReport:
         bv, snapshot, reused, title="Recursive function groups",
         summary=(("Groups", str(len(groups))), ("Functions in groups", str(sum(len(group) for group in groups)))),
         notes=notes, components=tuple(tuple(group) for group in shown), extra_edges=tuple(edges),
+        should_stop=_stopper(task),
     )
     _publish(bv, report)
     return report
@@ -1685,6 +1782,15 @@ def cmd_paths_to_referenced(bv: Any, address: int) -> None:
     _start("finding paths", lambda task: _run_paths(task, bv, query))
 
 
+@_command("Paths To Functions Referencing Here")
+def cmd_paths_to_referencing(bv: Any, address: int) -> None:
+    target = adapter.data_address(bv, address)
+    if not adapter.referencing_functions(bv, target, cap=1)[0]:
+        raise _UserError(f"no function's code references {target:#x}.")
+    query = _ask_referencing_query(f"{TITLE}: paths to functions referencing {target:#x}", target)
+    _start("finding paths", lambda task: _run_referencing_paths(task, bv, query))
+
+
 @_command("Sinks Reachable From This Function")
 def cmd_sinks_from_here(bv: Any, func: Any) -> None:
     start = _function_start(func)
@@ -1721,8 +1827,8 @@ def cmd_show_graph(bv: Any) -> None:
         too_large = _too_large_for_a_graph(report)
         if too_large is not None:
             _message(TITLE, too_large)
-        else:
-            adapter.show_graph(bv, report)
+        else:  # building a graph of up to MAX_GRAPH_NODES functions takes a while: off the UI thread
+            _start("drawing the last result", lambda task: _present_graph(bv, report))
 
 
 @_command("Export Last Result")
@@ -1750,6 +1856,15 @@ def _address_is_valid(bv: Any, address: Any) -> bool:
     return bv is not None and isinstance(address, int) and bool(adapter.referenced_addresses(bv, address))
 
 
+def _data_is_referenced(bv: Any, address: Any) -> bool:
+    """Whether ``address`` is data (outside every function) that code of some function references."""
+    if bv is None or not isinstance(address, int) or isinstance(address, bool):
+        return False
+    if list(bv.get_functions_containing(address)):
+        return False
+    return bool(adapter.referencing_functions(bv, adapter.data_address(bv, address), cap=1)[0])
+
+
 def _has_last_result(bv: Any) -> bool:
     return bv is not None and _last_report(bv) is not None
 
@@ -1767,6 +1882,9 @@ COMMANDS: tuple[tuple[str, str, str, Callable[..., None], Callable[..., bool]], 
     ("address", MENU + "Paths To The Function Referenced Here...",
      "Find call paths to the function called or referenced by the instruction at the cursor",
      cmd_paths_to_referenced, _address_is_valid),
+    ("address", MENU + "Paths To Functions Referencing Here...",
+     "Find call paths to the functions whose code references the data at the cursor",
+     cmd_paths_to_referencing, _data_is_referenced),
     ("function", MENU + "Sinks Reachable From This Function...",
      "Shortest call path from the current function to each matching sink", cmd_sinks_from_here, _function_is_valid),
     ("function", MENU + "Sources Reaching This Function...",

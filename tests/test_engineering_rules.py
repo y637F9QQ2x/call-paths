@@ -257,6 +257,113 @@ def test_modules_with_code_use_postponed_annotations(path):
     ), f"{_rel(path)} lacks 'from __future__ import annotations'"
 
 
+CLOCKS = {"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "process_time_ns"}
+PERF_SWITCH = "CALL_PATHS_PERF"
+
+
+def _reads_a_clock(node: ast.AST) -> bool:
+    for item in ast.walk(node):
+        if isinstance(item, ast.Call):
+            func = item.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name in CLOCKS:
+                return True
+    return False
+
+
+def _mentions_perf_switch(node: ast.AST) -> bool:
+    return any(isinstance(item, ast.Constant) and item.value == PERF_SWITCH for item in ast.walk(node))
+
+
+def _ungated_clock_asserts(tree: ast.AST) -> list[int]:
+    """Lines of asserts that compare clock readings without sitting under an ``if ...CALL_PATHS_PERF...``.
+
+    A name counts as a clock reading when it is assigned (anywhere in the
+    same function or module body) from an expression that calls
+    ``time.perf_counter``, ``time.monotonic`` or ``time.process_time``, or from
+    one that uses such a name (``elapsed = time.perf_counter() - started``).
+    """
+    found: list[int] = []
+    scopes = [tree] + [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for scope in scopes:
+        timed: set[str] = set()
+        assignments = [node for node in ast.walk(scope) if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign))]
+        changed = True
+        while changed:  # names derived from clock readings are clock readings too
+            changed = False
+            for node in assignments:
+                value = node.value
+                if value is None:
+                    continue
+                uses = {item.id for item in ast.walk(value) if isinstance(item, ast.Name)}
+                if not (_reads_a_clock(value) or uses & timed):
+                    continue
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    for item in ast.walk(target):
+                        if isinstance(item, ast.Name) and item.id not in timed:
+                            timed.add(item.id)
+                            changed = True
+
+        def visit(node: ast.AST, gated: bool) -> None:
+            if isinstance(node, ast.Assert):
+                test = node.test
+                compares = [item for item in ast.walk(test) if isinstance(item, ast.Compare)]
+                timed_compare = any(
+                    _reads_a_clock(item) or {name.id for name in ast.walk(item) if isinstance(name, ast.Name)} & timed
+                    for item in compares
+                )
+                if timed_compare and not gated:
+                    found.append(node.lineno)
+            for child in ast.iter_child_nodes(node):
+                if child is not scope and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue  # checked as its own scope
+                child_gated = gated
+                if isinstance(node, ast.If) and child in node.body and _mentions_perf_switch(node.test):
+                    child_gated = True
+                visit(child, child_gated)
+
+        visit(scope, False)
+    return sorted(set(found))
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_clock_assertions_are_gated_behind_the_perf_switch(path):
+    """No elapsed-time assertion runs by default: shared CI runners are several times slower than a dev box."""
+    assert _ungated_clock_asserts(_tree(path)) == [], f"{_rel(path)}: ungated elapsed-time assertion"
+
+
+def test_the_clock_assertion_check_catches_ungated_asserts():
+    ungated = ast.parse(
+        "import time\n"
+        "def test_x():\n"
+        "    started = time.perf_counter()\n"
+        "    work()\n"
+        "    elapsed = time.perf_counter() - started\n"
+        "    assert elapsed < 5\n"
+        "    assert time.monotonic() - started < 9\n"
+        "    slowest = 0.0\n"
+        "    slowest = max(slowest, elapsed)\n"
+        "    assert slowest < 1\n"
+        "    assert work() == 3\n"
+    )
+    assert _ungated_clock_asserts(ungated) == [6, 7, 10]
+    gated = ast.parse(
+        "import os, time\n"
+        "def test_x():\n"
+        "    started = time.monotonic()\n"
+        "    elapsed = time.monotonic() - started\n"
+        "    if os.environ.get('CALL_PATHS_PERF'):\n"
+        "        assert elapsed < 5\n"
+        "    else:\n"
+        "        assert elapsed >= 0\n"
+        "    assert result == 1\n"
+    )
+    assert _ungated_clock_asserts(gated) == [8]  # the else branch is not gated
+    module_level = ast.parse("import time\nstart = time.process_time()\nassert time.process_time() - start < 1\n")
+    assert _ungated_clock_asserts(module_level) == [3]
+
+
 def test_the_fake_api_is_the_one_under_test():
     import binaryninja
 

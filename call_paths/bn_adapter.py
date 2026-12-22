@@ -55,6 +55,7 @@ __all__ = [
     "build_snapshot",
     "cached_snapshot_count",
     "clear_cache",
+    "data_address",
     "edge_kinds_for",
     "entry_points",
     "fetch_snapshot",
@@ -63,14 +64,17 @@ __all__ = [
     "image_info",
     "invalidate",
     "link_for",
+    "present_graph",
     "present_report",
     "referenced_addresses",
     "reference_cap_text",
     "referenced_function",
+    "referencing_functions",
     "render_report",
     "session_key",
     "show_graph",
     "show_report",
+    "tail_call_budget_text",
     "truncation_text",
     "wait_for_analysis",
 ]
@@ -88,6 +92,7 @@ LINK_PREFIX = "binaryninja://?expr="
 _PROGRESS_EVERY = 256
 _CANCEL_EVERY = 32
 _SITE_CANCEL_EVERY = 256
+_IL_CANCEL_EVERY = 64
 _ANALYSIS_POLL_SECONDS = 0.5
 
 _IMPORT_SYMBOLS = ("ImportAddressSymbol", "ImportedFunctionSymbol", "ExternalSymbol", "ImportedDataSymbol")
@@ -697,10 +702,11 @@ def _reference_sources(bv: Any, target: int) -> tuple[list[tuple[int, Any]], boo
     :data:`MAX_CODE_REFS` or :data:`MAX_DATA_REFS`, so some sources were not read.
     """
     sources: list[tuple[int, Any]] = []
-    code_refs, capped = _capped_list(bv.get_code_refs(target), MAX_CODE_REFS)
+    # max_items makes Binary Ninja's core stop after the references read here instead of building every one.
+    code_refs, capped = _capped_list(bv.get_code_refs(target, max_items=MAX_CODE_REFS + 1), MAX_CODE_REFS)
     for reference in code_refs:
         sources.append((reference.address, reference.function))
-    data_refs, more = _capped_list(bv.get_data_refs(target), MAX_DATA_REFS)
+    data_refs, more = _capped_list(bv.get_data_refs(target, max_items=MAX_DATA_REFS + 1), MAX_DATA_REFS)
     capped = capped or more
     for data in data_refs:
         holders = [data]
@@ -712,7 +718,7 @@ def _reference_sources(bv: Any, target: int) -> tuple[list[tuple[int, Any]], boo
         if holder is not None and holder != data:
             holders.append(holder)  # a table or vtable: code refers to its start
         for address in holders:
-            holder_refs, more = _capped_list(bv.get_code_refs(address), MAX_CODE_REFS)
+            holder_refs, more = _capped_list(bv.get_code_refs(address, max_items=MAX_CODE_REFS + 1), MAX_CODE_REFS)
             capped = capped or more
             for reference in holder_refs:
                 sources.append((reference.address, reference.function))
@@ -1116,6 +1122,40 @@ def referenced_function(bv: Any, address: int, snapshot: Snapshot) -> int | None
     return None
 
 
+def data_address(bv: Any, address: int) -> int:
+    """The start of the data variable containing ``address`` (``address`` itself when there is none)."""
+    try:
+        variable = bv.get_data_var_at(address)
+    except Exception:
+        variable = None
+    start = _address(getattr(variable, "address", None)) if variable is not None else None
+    return address if start is None else start
+
+
+def referencing_functions(bv: Any, address: int, *, cap: int | None = None) -> tuple[list[int], bool]:
+    """Starts of the functions whose code references ``address``, sorted, and whether some were not read.
+
+    At most ``cap`` (default :data:`MAX_CODE_REFS`) references are read; the
+    second value is ``True`` when there were more.  References from code
+    outside every function are left out.
+    """
+    limit = MAX_CODE_REFS if cap is None else max(cap, 1)
+    try:
+        references, capped = _capped_list(bv.get_code_refs(address, max_items=limit + 1), limit)
+    except Exception:
+        return [], False
+    starts: set[int] = set()
+    for reference in references:
+        try:
+            func = reference.function
+            start = _address(func.start) if func is not None else None
+        except Exception:
+            start = None
+        if start is not None:
+            starts.add(start)
+    return sorted(starts), capped
+
+
 def _is_tail_call(bv: Any, caller: int, site: int, functions: dict[int, Any]) -> bool:
     try:
         func = functions.get(caller)
@@ -1129,30 +1169,63 @@ def _is_tail_call(bv: Any, caller: int, site: int, functions: dict[int, Any]) ->
 
 
 def edge_kinds_for(
-    bv: Any, snapshot: Snapshot, edges: Iterable[tuple[int, int]], *, max_checks: int | None = None
+    bv: Any,
+    snapshot: Snapshot,
+    edges: Iterable[tuple[int, int]],
+    *,
+    max_checks: int | None = None,
+    should_stop: StopCallback | None = None,
+    unchecked: list[tuple[int, int]] | None = None,
 ) -> dict[tuple[int, int], str]:
     """Kinds of ``edges``: reference edges from the snapshot, plus tail calls found in the IL.
 
     An edge is a tail call when every recorded call site of it is one.  Only
     the edges of a report are examined, and at most ``max_checks`` call sites
     (default :data:`MAX_IL_CHECKS`) are looked up, so large reports stay fast;
-    edges beyond that are left as calls.
+    edges beyond that are left as calls and, when ``unchecked`` is given,
+    appended to it.  ``should_stop`` is polled while looking up call sites
+    (each look-up may make Binary Ninja generate IL); :class:`SearchCancelled`
+    is raised when it says so.
     """
     budget = MAX_IL_CHECKS if max_checks is None else max_checks
     kinds: dict[tuple[int, int], str] = {}
     functions: dict[int, Any] = {}
+    checked = 0
     for edge in edges:
         kind = snapshot.edge_kinds.get(edge)
         if kind is not None:
             kinds[edge] = kind
             continue
         sites = snapshot.sites.get(edge, ())
-        if not sites or budget < len(sites):
+        if not sites:
+            continue
+        if budget < len(sites):
+            if unchecked is not None:
+                unchecked.append(edge)
             continue
         budget -= len(sites)
-        if all(_is_tail_call(bv, edge[0], site, functions) for site in sites):
+        tail = True
+        for site in sites:
+            if checked % _IL_CANCEL_EVERY == 0:
+                _check(should_stop)
+            checked += 1
+            if not _is_tail_call(bv, edge[0], site, functions):
+                tail = False
+                break
+        if tail:
             kinds[edge] = EDGE_TAIL_CALL
     return kinds
+
+
+def tail_call_budget_text(count: int) -> str:
+    """Why ``count`` edges of a report were not checked for tail calls (``""`` when none was skipped)."""
+    if not count:
+        return ""
+    return (
+        f"Tail calls were looked up for at most {MAX_IL_CHECKS} call sites per report, so at least "
+        f"{count} edge{'' if count == 1 else 's'} {'is' if count == 1 else 'are'} shown as "
+        f"{'a call' if count == 1 else 'calls'} without that check."
+    )
 
 
 # ------------------------------------------------------------------ showing
@@ -1254,12 +1327,20 @@ def build_flow_graph(report: PathReport) -> Any:
     return graph
 
 
-def show_graph(bv: Any, report: PathReport) -> None:
-    """Show ``report`` as a flow graph (no effect outside the UI)."""
-    graph = build_flow_graph(report)
-    title = report.title or "Call Paths"
+def present_graph(bv: Any, title: str, graph: Any) -> None:
+    """Show an already built flow graph (no effect outside the UI); a UI call only."""
     show = getattr(bv, "show_graph_report", None)
     if callable(show):
         show(title, graph)
     else:
         bn.show_graph_report(title, graph)
+
+
+def show_graph(bv: Any, report: PathReport) -> None:
+    """Show ``report`` as a flow graph (no effect outside the UI).
+
+    Building the graph can take a while for large results, so callers on a
+    worker thread call :func:`build_flow_graph` there and pass the graph to
+    :func:`present_graph` on the UI thread instead.
+    """
+    present_graph(bv, report.title or "Call Paths", build_flow_graph(report))

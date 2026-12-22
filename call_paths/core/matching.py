@@ -142,6 +142,7 @@ INPUT_CATEGORIES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "GetEnvironmentVariableA", "GetEnvironmentVariableW",
             "RegQueryValueExA", "RegQueryValueExW", "RegGetValueA", "RegGetValueW",
             "NtQueryValueKey", "ZwQueryValueKey", "RtlQueryRegistryValues",
+            "RegEnumValueA", "RegEnumValueW", "NtQueryMultipleValueKey", "ZwQueryMultipleValueKey",
         ),
     ),
     (
@@ -151,6 +152,8 @@ INPUT_CATEGORIES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "msgrcv", "mq_receive", "mq_timedreceive",
             "GetDlgItemTextA", "GetDlgItemTextW", "GetWindowTextA", "GetWindowTextW", "GetClipboardData",
             "ReadProcessMemory", "PeekNamedPipe",
+            "NtReadVirtualMemory", "ZwReadVirtualMemory",
+            "DeviceIoControl", "NtDeviceIoControlFile", "ZwDeviceIoControlFile",
         ),
     ),
     (

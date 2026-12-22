@@ -19,6 +19,7 @@ EXPECTED_COMMANDS = {
     "Call Paths\\Paths To This Function...": "function",
     "Call Paths\\Paths From Entry Points To This Function...": "function",
     "Call Paths\\Paths To The Function Referenced Here...": "address",
+    "Call Paths\\Paths To Functions Referencing Here...": "address",
     "Call Paths\\Sinks Reachable From This Function...": "function",
     "Call Paths\\Sources Reaching This Function...": "function",
     "Call Paths\\Sources To Sinks...": "global",
