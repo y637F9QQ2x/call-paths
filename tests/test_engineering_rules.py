@@ -257,7 +257,9 @@ def test_modules_with_code_use_postponed_annotations(path):
     ), f"{_rel(path)} lacks 'from __future__ import annotations'"
 
 
-CLOCKS = {"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "process_time_ns"}
+CLOCKS = {
+    "perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "process_time_ns", "time", "time_ns",
+}
 PERF_SWITCH = "CALL_PATHS_PERF"
 
 
@@ -271,8 +273,42 @@ def _reads_a_clock(node: ast.AST) -> bool:
     return False
 
 
-def _mentions_perf_switch(node: ast.AST) -> bool:
-    return any(isinstance(item, ast.Constant) and item.value == PERF_SWITCH for item in ast.walk(node))
+def _is_perf_switch(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value == PERF_SWITCH
+
+
+def _reads_perf_switch(node: ast.AST) -> bool:
+    """``os.environ.get(PERF)``, ``os.getenv(PERF)``, ``os.environ[PERF]`` or ``PERF in os.environ``."""
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        return name in {"get", "getenv"} and bool(node.args) and _is_perf_switch(node.args[0])
+    if isinstance(node, ast.Subscript):
+        return _is_perf_switch(node.slice)
+    if isinstance(node, ast.Compare):
+        return len(node.ops) == 1 and isinstance(node.ops[0], ast.In) and _is_perf_switch(node.left)
+    return False
+
+
+def _perf_gate(test: ast.AST) -> str | None:
+    """Which branch of an ``if test`` runs only when the perf switch is set: "body", "orelse" or None.
+
+    Only a positive read of the switch (or an ``and`` with one) gates the body;
+    ``not <read>`` and ``PERF not in os.environ`` gate the else branch; a read
+    under ``or`` or any other expression gates nothing.
+    """
+    if _reads_perf_switch(test):
+        return "body"
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and any(map(_reads_perf_switch, test.values)):
+        return "body"
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _reads_perf_switch(test.operand):
+        return "orelse"
+    if (
+        isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.NotIn)
+        and _is_perf_switch(test.left)
+    ):
+        return "orelse"
+    return None
 
 
 def _ungated_clock_asserts(tree: ast.AST) -> list[int]:
@@ -319,8 +355,10 @@ def _ungated_clock_asserts(tree: ast.AST) -> list[int]:
                 if child is not scope and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     continue  # checked as its own scope
                 child_gated = gated
-                if isinstance(node, ast.If) and child in node.body and _mentions_perf_switch(node.test):
-                    child_gated = True
+                if isinstance(node, ast.If):
+                    gate = _perf_gate(node.test)
+                    if (gate == "body" and child in node.body) or (gate == "orelse" and child in node.orelse):
+                        child_gated = True
                 visit(child, child_gated)
 
         visit(scope, False)
@@ -362,6 +400,42 @@ def test_the_clock_assertion_check_catches_ungated_asserts():
     assert _ungated_clock_asserts(gated) == [8]  # the else branch is not gated
     module_level = ast.parse("import time\nstart = time.process_time()\nassert time.process_time() - start < 1\n")
     assert _ungated_clock_asserts(module_level) == [3]
+
+
+def test_the_clock_assertion_check_needs_a_positive_perf_gate():
+    negated = ast.parse(
+        "import os, time\n"
+        "def test_x():\n"
+        "    started = time.perf_counter()\n"
+        "    elapsed = time.perf_counter() - started\n"
+        "    if not os.environ.get('CALL_PATHS_PERF'):\n"
+        "        assert elapsed < 5\n"
+        "    else:\n"
+        "        assert elapsed < 1\n"
+        "    if os.environ.get('CALL_PATHS_PERF') or True:\n"
+        "        assert elapsed < 2\n"
+        "    if 'CALL_PATHS_PERF' not in os.environ:\n"
+        "        assert elapsed < 3\n"
+        "    if 'CALL_PATHS_PERF' in os.environ and elapsed:\n"
+        "        assert elapsed < 4\n"
+        "    if os.environ['CALL_PATHS_PERF']:\n"
+        "        assert elapsed < 6\n"
+        "    if os.getenv('CALL_PATHS_PERF'):\n"
+        "        assert elapsed < 7\n"
+        "    if print('CALL_PATHS_PERF'):\n"
+        "        assert elapsed < 8\n"
+    )
+    # the not-branch, the or-gate, the not-in branch and an unrelated mention are flagged; the rest are gated
+    assert _ungated_clock_asserts(negated) == [6, 10, 12, 20]
+    wall_clock = ast.parse(
+        "import time\n"
+        "def test_x():\n"
+        "    started = time.time()\n"
+        "    assert time.time() - started < 5\n"
+        "    begun = time.time_ns()\n"
+        "    assert time.time_ns() - begun < 5\n"
+    )
+    assert _ungated_clock_asserts(wall_clock) == [4, 6]
 
 
 def test_the_fake_api_is_the_one_under_test():

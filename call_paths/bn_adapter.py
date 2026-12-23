@@ -56,6 +56,7 @@ __all__ = [
     "cached_snapshot_count",
     "clear_cache",
     "data_address",
+    "data_range",
     "edge_kinds_for",
     "entry_points",
     "fetch_snapshot",
@@ -1122,38 +1123,80 @@ def referenced_function(bv: Any, address: int, snapshot: Snapshot) -> int | None
     return None
 
 
-def data_address(bv: Any, address: int) -> int:
-    """The start of the data variable containing ``address`` (``address`` itself when there is none)."""
+def data_range(bv: Any, address: int) -> tuple[int, int]:
+    """``(start, length)`` of the data variable containing ``address`` (``(address, 1)`` when there is none)."""
     try:
         variable = bv.get_data_var_at(address)
     except Exception:
         variable = None
     start = _address(getattr(variable, "address", None)) if variable is not None else None
-    return address if start is None else start
+    if start is None:
+        return address, 1
+    try:
+        length = int(len(variable))
+    except Exception:
+        length = 1
+    return start, max(length, 1)
 
 
-def referencing_functions(bv: Any, address: int, *, cap: int | None = None) -> tuple[list[int], bool]:
-    """Starts of the functions whose code references ``address``, sorted, and whether some were not read.
+def data_address(bv: Any, address: int) -> int:
+    """The start of the data variable containing ``address`` (``address`` itself when there is none)."""
+    return data_range(bv, address)[0]
 
-    At most ``cap`` (default :data:`MAX_CODE_REFS`) references are read; the
-    second value is ``True`` when there were more.  References from code
-    outside every function are left out.
+
+@dataclass(frozen=True)
+class ReferencingFunctions:
+    """What :func:`referencing_functions` read.
+
+    ``starts`` are the referencing functions' starts, sorted; ``capped`` is
+    ``True`` when there were more references than were read; ``unreadable`` is
+    ``True`` when the reference list itself could not be read; ``failed``
+    counts the references read whose function could not be resolved.
+    """
+
+    starts: list[int]
+    capped: bool = False
+    unreadable: bool = False
+    failed: int = 0
+
+    @property
+    def incomplete(self) -> bool:
+        """Whether some referencing functions may be missing."""
+        return self.capped or self.unreadable or self.failed > 0
+
+
+def referencing_functions(
+    bv: Any, address: int, *, length: int = 1, cap: int | None = None
+) -> ReferencingFunctions:
+    """The functions whose code references any byte in ``address .. address + length - 1``.
+
+    At most ``cap`` (default :data:`MAX_CODE_REFS`) references are read.
+    References from code outside every function are left out.  A failed read
+    is reported in the result (``unreadable``, ``failed``) for the caller to
+    log and note, never dropped silently.
     """
     limit = MAX_CODE_REFS if cap is None else max(cap, 1)
     try:
-        references, capped = _capped_list(bv.get_code_refs(address, max_items=limit + 1), limit)
+        references, capped = _capped_list(
+            bv.get_code_refs(address, max(int(length), 1), max_items=limit + 1), limit
+        )
     except Exception:
-        return [], False
+        return ReferencingFunctions([], unreadable=True)
     starts: set[int] = set()
+    failed = 0
     for reference in references:
         try:
             func = reference.function
-            start = _address(func.start) if func is not None else None
+            if func is None:
+                continue  # code outside every function
+            start = _address(func.start)
         except Exception:
             start = None
-        if start is not None:
+        if start is None:
+            failed += 1
+        else:
             starts.add(start)
-    return sorted(starts), capped
+    return ReferencingFunctions(sorted(starts), capped, False, failed)
 
 
 def _is_tail_call(bv: Any, caller: int, site: int, functions: dict[int, Any]) -> bool:

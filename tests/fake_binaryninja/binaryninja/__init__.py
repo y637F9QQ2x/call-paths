@@ -1350,8 +1350,14 @@ class FakeBinaryView:
         self._count("get_code_refs")
         if addr in self.broken_refs:
             raise RuntimeError("references unavailable")
-        found = [(start, site) for (start, site), targets in self.calls.items() if addr in targets]
-        found.extend(self.code_refs.get(addr, []))
+        # like Binary Ninja: with a length, the references to any byte in addr .. addr + length - 1
+        span = range(addr, addr + (1 if length is None else length))
+        found = [
+            (start, site) for (start, site), targets in self.calls.items() if any(t in span for t in targets)
+        ]
+        for target, refs in self.code_refs.items():
+            if target in span:
+                found.extend(refs)
         for start, site in sorted(set(found))[:max_items]:
             yield ReferenceSource(self._functions.get(start), self.arch, site)
 

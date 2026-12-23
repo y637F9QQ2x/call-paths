@@ -320,15 +320,18 @@ def test_referencing_functions(program, monkeypatch):
     view = program.view
     view.add_code_ref(DATA, program["log_msg"], 0x40181C)  # the same function twice
     view.add_code_ref(DATA, 0x9999, 0x9999)  # outside every function
-    assert adapter.referencing_functions(view, DATA) == ([program["copy_field"], program["log_msg"]], False)
-    assert adapter.referencing_functions(view, 0x123456) == ([], False)
+    found = adapter.referencing_functions(view, DATA)
+    assert found == adapter.ReferencingFunctions([program["copy_field"], program["log_msg"]], False, False, 0)
+    assert not found.incomplete
+    assert adapter.referencing_functions(view, 0x123456) == adapter.ReferencingFunctions([])
     monkeypatch.setattr(adapter, "MAX_CODE_REFS", 2)
-    starts, capped = adapter.referencing_functions(view, DATA)
-    assert capped and len(starts) <= 2
-    assert adapter.referencing_functions(view, DATA, cap=1)[1] is True
-    assert adapter.referencing_functions(view, DATA, cap=0)[1] is True  # at least one reference is read
+    found = adapter.referencing_functions(view, DATA)
+    assert found.capped and found.incomplete and len(found.starts) <= 2
+    assert adapter.referencing_functions(view, DATA, cap=1).capped is True
+    assert adapter.referencing_functions(view, DATA, cap=0).capped is True  # at least one reference is read
     view.broken_refs.add(DATA)
-    assert adapter.referencing_functions(view, DATA) == ([], False)
+    found = adapter.referencing_functions(view, DATA)
+    assert found == adapter.ReferencingFunctions([], unreadable=True) and found.incomplete
 
 
 def test_referencing_functions_with_broken_references():
@@ -341,11 +344,16 @@ def test_referencing_functions_with_broken_references():
         def __init__(self, function):
             self.function = function
 
+    class NoStart:
+        start = None
+
     class View:
         def get_code_refs(self, addr, length=None, max_items=None):
-            return iter([Ref(Gone()), Ref(None)])
+            return iter([Ref(Gone()), Ref(None), Ref(NoStart())])
 
-    assert adapter.referencing_functions(View(), 0x10) == ([], False)
+    # Ref(None) is code outside every function (not a failure); the other two could not be resolved
+    found = adapter.referencing_functions(View(), 0x10)
+    assert found == adapter.ReferencingFunctions([], False, False, 2) and found.incomplete
 
 
 def test_paths_to_functions_referencing_here(program):
@@ -402,7 +410,10 @@ def test_referencing_paths_report_capped_and_missing_references(program, monkeyp
 
 def test_referencing_paths_when_the_referencing_function_is_not_in_the_graph(program, monkeypatch):
     with_data(program)
-    monkeypatch.setattr(adapter, "referencing_functions", lambda bv, address, cap=None: ([0x7FFF0000], False))
+    monkeypatch.setattr(
+        adapter, "referencing_functions",
+        lambda bv, address, length=1, cap=None: adapter.ReferencingFunctions([0x7FFF0000]),
+    )
     plugin._run_referencing_paths(_Task(), program.view, plugin.ReferencingQuery("main", DATA, 10, 12))
     assert "None of the 1 function referencing 0x700000 is in the call graph." in last_report()["plaintext"]
 
@@ -417,6 +428,96 @@ def test_referencing_command_refuses_unreferenced_data_and_dismissed_dialogs(pro
     bn.queue_answers("get_form_input", ["", 10, 12, ""])
     run("Paths To Functions Referencing Here...", program.view, DATA)
     assert errors()[-1] == "Paths To Functions Referencing Here: From: enter a function name or address."
+
+
+def test_data_range_is_the_whole_data_item(program):
+    with_data(program)
+    assert adapter.data_range(program.view, DATA + 8) == (DATA, 0x20)
+    assert adapter.data_range(program.view, 0x123456) == (0x123456, 1)
+
+    class Variable:
+        address = 0x40
+
+        def __len__(self):
+            raise RuntimeError("no type")
+
+    class Empty(Variable):
+        def __len__(self):
+            return 0
+
+    class View:
+        def __init__(self, variable):
+            self.variable = variable
+
+        def get_data_var_at(self, address):
+            return self.variable
+
+    assert adapter.data_range(View(Variable()), 0x44) == (0x40, 1)
+    assert adapter.data_range(View(Empty()), 0x44) == (0x40, 1)
+
+
+def test_references_to_an_interior_field_are_counted(program):
+    """Code that references only a field inside the data item still counts, and the command is enabled there."""
+    view = program.view
+    view.data_vars[DATA] = 0x20
+    view.add_code_ref(DATA + 0x10, program["copy_field"], 0x401618)  # only the field at +0x10
+    found = adapter.referencing_functions(view, DATA, length=0x20)
+    assert found.starts == [program["copy_field"]]
+    entry = command("Paths To Functions Referencing Here...")
+    assert entry["is_valid"](view, DATA) is True
+    assert entry["is_valid"](view, DATA + 0x10) is True
+    bn.queue_answers("get_form_input", ["main", 10, 12, ""])
+    run("Paths To Functions Referencing Here...", view, DATA + 4)
+    assert not errors()
+    report = plugin._last_report(view)
+    assert report.paths == ((program["main"], program["handle_client"], program["process"], program["copy_field"]),)
+    assert f"Referencing: {DATA:#x}: 1 function" in last_report()["plaintext"]
+    # a reference just past the item does not count
+    view.data_vars[0x720000] = 0x8
+    view.add_code_ref(0x720008, program["log_msg"], 0x401818)
+    assert adapter.referencing_functions(view, 0x720000, length=8).starts == []
+    assert entry["is_valid"](view, 0x720000) is False
+
+
+def test_unreadable_references_are_logged_and_noted(program):
+    """A failed reference read is not reported as 'no function references it' (rule: no silent data loss)."""
+    with_data(program)
+    view = program.view
+    view.broken_refs.add(DATA)
+    entry = command("Paths To Functions Referencing Here...")
+    assert entry["is_valid"](view, DATA) is True  # kept enabled so the failure is reported, not hidden
+    run("Paths To Functions Referencing Here...", view, DATA)
+    assert errors() == [f"Paths To Functions Referencing Here: the code references to {DATA:#x} could not be read."]
+    plugin._run_referencing_paths(_Task(), view, plugin.ReferencingQuery("main", DATA, 10, 12))
+    text = last_report()["plaintext"]
+    assert f"The code references to {DATA:#x} could not be read; the result may be incomplete." in text
+    assert "No function's code references" not in text
+    assert f"Referencing: {DATA:#x}: at least 0 functions" in text
+    assert any("could not be read; the result may be incomplete" in message for message in bn.logged("warn"))
+
+
+def test_partly_unresolved_references_are_logged_and_noted(program, monkeypatch):
+    with_data(program)
+    view = program.view
+    monkeypatch.setattr(
+        adapter, "referencing_functions",
+        lambda bv, address, length=1, cap=None: adapter.ReferencingFunctions([program["log_msg"]], failed=3),
+    )
+    plugin._run_referencing_paths(_Task(), view, plugin.ReferencingQuery("main", DATA, 10, 12))
+    text = last_report()["plaintext"]
+    assert f"The code references to {DATA:#x} could not all be read (3 failed)" in text
+    assert f"Referencing: {DATA:#x}: at least 1 function" in text
+    assert any("(3 failed)" in message for message in bn.logged("warn"))
+    monkeypatch.setattr(
+        adapter, "referencing_functions",
+        lambda bv, address, length=1, cap=None: adapter.ReferencingFunctions([], failed=1),
+    )
+    plugin._run_referencing_paths(_Task(), view, plugin.ReferencingQuery("main", DATA, 10, 12))
+    text = last_report()["plaintext"]
+    assert "(1 failed)" in text and "No function's code references" not in text
+    assert command("Paths To Functions Referencing Here...")["is_valid"](view, DATA) is True
+    run("Paths To Functions Referencing Here...", view, DATA)
+    assert errors()[-1] == f"Paths To Functions Referencing Here: the code references to {DATA:#x} could not be read."
 
 
 class _Task:

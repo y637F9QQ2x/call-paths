@@ -1515,7 +1515,9 @@ def _run_referencing_paths(task: Any, bv: Any, query: ReferencingQuery) -> PathR
     source = _resolve(bv, snapshot, query.source, "From", should_stop=stop)
     task.progress = f"{TITLE}: reading references"
     where = f"{query.address:#x}"
-    starts, capped = adapter.referencing_functions(bv, query.address)
+    start, length = adapter.data_range(bv, query.address)
+    found_refs = adapter.referencing_functions(bv, start, length=length)
+    starts = found_refs.starts
     targets = {snapshot.canonical(start) for start in starts if snapshot.graph.has_node(snapshot.canonical(start))}
     avoid, avoid_label = _avoid_nodes(bv, snapshot, query.avoid, {source}, should_stop=stop)
     in_graph = len(targets)
@@ -1525,15 +1527,27 @@ def _run_referencing_paths(task: Any, bv: Any, query: ReferencingQuery) -> PathR
     ordered = sorted(found.values(), key=lambda path: (len(path), path[-1]))
     shown = [tuple(path) for path in ordered[: query.count]]
     notes: list[str] = []
-    if capped:
+    if found_refs.capped:
         note = (
             f"The code references to {where} were read only partially (at most {adapter.MAX_CODE_REFS}), so "
             "some functions referencing it may be missing."
         )
         bn.log_warn(f"{TITLE}: {note}")
         notes.append(note)
+    if found_refs.unreadable:
+        note = f"The code references to {where} could not be read; the result may be incomplete."
+        bn.log_warn(f"{TITLE}: {note}")
+        notes.append(note)
+    elif found_refs.failed:
+        note = (
+            f"The code references to {where} could not all be read ({found_refs.failed} failed); the result may "
+            "be incomplete."
+        )
+        bn.log_warn(f"{TITLE}: {note}")
+        notes.append(note)
     if not starts:
-        notes.append(f"No function's code references {where}.")
+        if not (found_refs.unreadable or found_refs.failed):
+            notes.append(f"No function's code references {where}.")
     elif not in_graph:
         notes.append(f"None of the {_plural(len(starts), 'function')} referencing {where} is in the call graph.")
     elif not targets:
@@ -1549,7 +1563,7 @@ def _run_referencing_paths(task: Any, bv: Any, query: ReferencingQuery) -> PathR
         )
     summary = [
         ("From", snapshot.label(source)),
-        ("Referencing", f"{where}: {_plural(len(targets), 'function')}"),
+        ("Referencing", f"{where}: {'at least ' if found_refs.incomplete else ''}{_plural(len(targets), 'function')}"),
         ("Search", f"shortest path to each referencing function, at most {_plural(query.depth, 'call')}"),
     ]
     if avoid_label:
@@ -1784,8 +1798,11 @@ def cmd_paths_to_referenced(bv: Any, address: int) -> None:
 
 @_command("Paths To Functions Referencing Here")
 def cmd_paths_to_referencing(bv: Any, address: int) -> None:
-    target = adapter.data_address(bv, address)
-    if not adapter.referencing_functions(bv, target, cap=1)[0]:
+    target, length = adapter.data_range(bv, address)
+    found = adapter.referencing_functions(bv, target, length=length)
+    if not found.starts:
+        if found.unreadable or found.failed:
+            raise _UserError(f"the code references to {target:#x} could not be read.")
         raise _UserError(f"no function's code references {target:#x}.")
     query = _ask_referencing_query(f"{TITLE}: paths to functions referencing {target:#x}", target)
     _start("finding paths", lambda task: _run_referencing_paths(task, bv, query))
@@ -1862,7 +1879,10 @@ def _data_is_referenced(bv: Any, address: Any) -> bool:
         return False
     if list(bv.get_functions_containing(address)):
         return False
-    return bool(adapter.referencing_functions(bv, adapter.data_address(bv, address), cap=1)[0])
+    start, length = adapter.data_range(bv, address)
+    found = adapter.referencing_functions(bv, start, length=length, cap=1)
+    # a failed read keeps the command enabled: the command then reports the failure instead of hiding it
+    return bool(found.starts) or found.unreadable or found.failed > 0
 
 
 def _has_last_result(bv: Any) -> bool:
