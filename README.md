@@ -7,7 +7,8 @@ function is reached from the entry points; the dangerous calls reachable from
 a function; and functions that link an input API to a dangerous sink. Every
 search stops at a length limit and, where it enumerates, at a step budget
 (*Search Step Limit*). It can be cancelled from the status bar, and it visits
-callees in ascending address order, so the same input gives the same result.
+callers and callees in ascending address order, so the same input gives the
+same result.
 
 ## Installation
 
@@ -136,8 +137,8 @@ a file with the `DF_1_PIE` flag, or with an interpreter (`PT_INTERP`) and no
 `DT_SONAME`, is an executable. The header is read through the parent (raw)
 view, with every offset bounds-checked.
 
-Paths are grouped by what their starting point is (entry points first, then
-exports, then uncalled functions) and listed closest first within each group,
+Paths are listed by the role of their starting point (entry points first,
+then exports, then uncalled functions) and closest first within each group,
 so the program's real entry chain is never pushed out by direct callers that
 happen to be exported. Each heading names the role, for example *Path 1 from
 entry point main* or *Path 2 from export walk_tree*, and the summary counts
@@ -261,13 +262,13 @@ it does.
   analysis Binary Ninja skipped (too large, over the analysis time limit),
   resolved targets outside every function, and functions whose call sites
   could not be read. Every report counts them, and its *Incomplete call
-  information* section lists the functions that have unresolved calls or
-  were not analysed, with links to the call sites: those on the result, or,
-  when nothing was found, those within reach of the search. The list is
-  ordered by relevance: functions on the result in the order the result mentions them,
-  then the others by the number of calls between them and the search's start
-  (or, for entry point searches, its end), so the records most likely to
-  explain a missing path are kept when the list is capped.
+  information* section lists the functions on the result (or, when nothing
+  was found, the functions within reach of the search) that have unresolved
+  calls or were not analysed, with links to the call sites. The list is
+  ordered by relevance: functions on the result in the order the result
+  mentions them, then the others by the number of calls between them and the
+  search's start (or, for entry point searches, its end), so the records most
+  likely to explain a missing path are kept when the list is capped.
 * Searching while Binary Ninja is still analysing the file waits for the
   analysis to finish (cancellable; setting *Wait for Analysis to Finish*). When
   it does not wait, or analysis is paused, the report says that the graph may
@@ -451,9 +452,9 @@ What the tests cover:
 
 CI runs the suite on ubuntu-latest and windows-latest with Python 3.10 to
 3.13 and fails when core line and branch coverage drops below 90%
-(`fail_under = 90`); at 1.1.0 the core measured 99%. Python 3.14 was run
-locally only. The suite does not drive a running Binary Ninja: the
-commands were exercised through the stand-in only.
+(`fail_under = 90`); at 1.1.0 the core measured 99%. It also passes on
+Python 3.14, run locally only. The suite does not drive a running Binary
+Ninja: the commands were exercised through the stand-in only.
 
 ## License
 
