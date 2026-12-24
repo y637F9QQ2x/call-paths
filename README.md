@@ -5,7 +5,9 @@ path, the K shortest paths, or every simple path up to a length limit, with
 functions to avoid or to pass through; call cycles through a function; how a
 function is reached from the entry points; the dangerous calls reachable from
 a function; and functions that link an input API to a dangerous sink. Every
-search is bounded, cancellable and deterministic.
+search stops at a length limit and, where it enumerates, at a step budget
+(*Search Step Limit*). It can be cancelled from the status bar, and it visits
+callees in ascending address order, so the same input gives the same result.
 
 ## Installation
 
@@ -16,9 +18,9 @@ Ninja build 10601 or later with Python 3 and no other packages.
 
 ## Commands
 
-All commands are in the **Plugins > Call Paths** menu. The commands that act on
+All commands are in the `Plugins > Call Paths` menu. The commands that act on
 "this function" need a current function (they are greyed out otherwise) and
-are also in the right-click **Plugins** menu of a function; *Paths To The
+are also in the right-click Plugins menu of a function; *Paths To The
 Function Referenced Here* needs the cursor on an instruction that calls or
 references a function, and *Paths To Functions Referencing Here* needs it on
 data (outside every function) that the code of some function references.
@@ -66,7 +68,9 @@ Every mode takes a maximum number of calls per path (1 to 256). The
 enumerating modes also stop after a work budget (setting *Search Step Limit*)
 and report that they did.
 
-**Constraints.** *Avoid functions* takes a comma-separated list of names,
+### Avoided and required functions
+
+*Avoid functions* takes a comma-separated list of names,
 addresses and `/regular expressions/`; no path passes through them (an
 ambiguous name avoids every function it matches; the start and the end of a
 search are never avoided). Use it to route around hubs such as logging,
@@ -75,7 +79,9 @@ visit in the given order (up to 16). Commas inside `()`, `<>` and `[]` do not
 split, so C++ signatures can be typed as they are. The report lists the
 constraints in its summary.
 
-**Cycles.** When *From* and *To* are the same function, the result is the call
+### Call cycles
+
+When *From* and *To* are the same function, the result is the call
 cycles through it (shortest, K shortest or all, as chosen); a function that
 calls itself has a cycle of one call. Finding a shortest simple path through a
 given function is NP-hard in a directed graph, so waypoint and cycle searches
@@ -104,17 +110,18 @@ one.
 
 ### Entry point searches
 
-*Start from* offers four sets of starting points: **entry points only**
+*Start from* offers four sets of starting points: *Entry points only*
 (`BinaryView.entry_functions`: the program entry, TLS callbacks, init arrays,
-user-added entries), **entry points and exported functions**, the same **plus
-every function nobody calls**, or **functions matching a pattern**. The file
-header decides what counts as an export and which choice comes first:
+user-added entries), *Entry points and exported functions*, *Entry points,
+exports and functions nobody calls*, and *Functions matching the pattern
+below*. The file header decides what counts as an export and which choice
+comes first:
 
-* In an ELF or Mach-O **executable** (including position-independent ones)
+* In an ELF or Mach-O executable (including position-independent ones)
   nearly every non-static function of an unstripped file has a global symbol;
   those are not exports and never count as such, and *Entry points only* is
   the default. The report says so when exports were asked for.
-* In a **shared library**, DLL or object file, function symbols with global or
+* In a shared library, DLL or object file, function symbols with global or
   weak binding are exports, and *Entry points and exported functions* is the
   default.
 * A PE executable's global function symbols come from its export directory,
@@ -129,8 +136,8 @@ a file with the `DF_1_PIE` flag, or with an interpreter (`PT_INTERP`) and no
 `DT_SONAME`, is an executable. The header is read through the parent (raw)
 view, with every offset bounds-checked.
 
-Paths are listed by the role of their starting point - entry points first,
-then exports, then uncalled functions - and within each group closest first,
+Paths are grouped by what their starting point is (entry points first, then
+exports, then uncalled functions) and listed closest first within each group,
 so the program's real entry chain is never pushed out by direct callers that
 happen to be exported. Each heading names the role, for example *Path 1 from
 entry point main* or *Path 2 from export walk_tree*, and the summary counts
@@ -147,7 +154,9 @@ says how many were left out. Each path's heading names the sink it reaches.
 
 ## Function names and patterns
 
-**Typed function references** are resolved in this order: an address with a
+### Typed function references
+
+A function typed in a dialog is resolved in this order: an address with a
 `0x` prefix; an exact name (display name, raw/mangled name or full name); a
 bare hexadecimal address; the *base name*; the name ignoring case; the base
 name ignoring case. When several functions match equally well, a list to
@@ -155,7 +164,9 @@ choose from appears, except that a thunk is dropped in favour of the function
 it jumps to. An address inside a function resolves to that function; the
 address of a merged thunk resolves to its target.
 
-**Source and sink definitions** combine a preset (or no preset) with an
+### Source and sink definitions
+
+A source or sink definition combines a preset (or no preset) with an
 optional Python regular expression that must match the whole name
 (`re.fullmatch`); when both are given, a function matching either counts.
 *Ignore case* applies to both. A function matches when the definition matches
@@ -193,6 +204,8 @@ can be used whole or by category; the settings *Additional Input APIs* and
   `dlopen`, `LoadLibrary*`). A name may be in more than one category, and
   `gets` and the `scanf` family are in both presets.
 
+### Regular expression checks
+
 Patterns run against names that come from the binary under analysis, so they
 are checked before use. Rejected are: patterns longer than 1000 characters;
 back-references and conditional groups; verbose mode; global flags such as
@@ -227,20 +240,20 @@ it does.
   into its middle) is an edge to that function. Imports can be left out with
   the *Include Imported Functions* setting; reports then say how many calls
   were dropped.
-* **Thunks** - functions that only jump to another function or import, such
-  as ELF PLT stubs and PE `j_` stubs (`Function.is_thunk`, or a function with an
-  imported-function symbol and a single call target) - are merged into their
-  targets, so every API is one node and a thunk's names become names of its
-  target. The *Merge Thunks Into Their Targets* setting turns this off; stubs
-  are then marked as imports.
+* Thunks are merged into their targets, so every API is one node and a
+  thunk's names become names of its target. A thunk is a function that only
+  jumps to another function or import, such as an ELF PLT stub or a PE `j_`
+  stub (`Function.is_thunk`, or a function with an imported-function symbol
+  and a single call target). The *Merge Thunks Into Their Targets* setting
+  turns this off; stubs are then marked as imports.
 * With *Include Address-Taken References* (off by default), a function whose
-  address is taken without being called - a thread start routine passed to
-  `CreateThread` or `pthread_create`, a window procedure, a `qsort` or
-  `atexit` callback - gets an edge from every function whose code takes it
-  (`BinaryView.get_code_refs`), and from every function that refers to a data
-  item pointing at it, such as a function table or vtable
-  (`BinaryView.get_data_refs`, one hop; at most 256 code and 64 data references
-  per function). These *reference* edges are dashed in graphs and marked
+  address is taken without being called gets an edge from every function
+  whose code takes it (`BinaryView.get_code_refs`), and from every function
+  that refers to a data item pointing at it, such as a function table or
+  vtable (`BinaryView.get_data_refs`, one hop; at most 256 code and 64 data
+  references per function). Typical cases are a thread start routine passed
+  to `CreateThread` or `pthread_create`, a window procedure, and a `qsort` or
+  `atexit` callback. These *reference* edges are dashed in graphs and marked
   "referenced at" in reports, so `recv_handler -> CreateThread(worker) ->
   worker -> strcpy`-style paths become visible.
 * What cannot be seen is reported, never dropped silently: call sites without
@@ -248,10 +261,10 @@ it does.
   analysis Binary Ninja skipped (too large, over the analysis time limit),
   resolved targets outside every function, and functions whose call sites
   could not be read. Every report counts them, and its *Incomplete call
-  information* section lists the functions on the result - or, when nothing
-  was found, within reach of the search - that have unresolved calls or were
-  not analysed, with links to the call sites. The list is ordered by
-  relevance: functions on the result in the order the result mentions them,
+  information* section lists the functions that have unresolved calls or
+  were not analysed, with links to the call sites: those on the result, or,
+  when nothing was found, those within reach of the search. The list is
+  ordered by relevance: functions on the result in the order the result mentions them,
   then the others by the number of calls between them and the search's start
   (or, for entry point searches, its end), so the records most likely to
   explain a missing path are kept when the list is capped.
@@ -277,7 +290,7 @@ Binary Ninja delivers these notifications as long as the `BinaryView` object
 they were registered with exists; when it is gone (a script or a command may
 receive a new one), Call Paths compares the function names instead, so
 renames are still caught, and the report asks for a rebuild if calls changed.
-Reports always say when the graph was reused. **Rebuild Call Graph** reads it
+Reports always say when the graph was reused. *Rebuild Call Graph* reads it
 again on demand; *Reuse the Call Graph Between Searches* turns the cache off.
 
 ## Export formats
@@ -292,8 +305,9 @@ again on demand; *Reuse the Call Graph Between Searches* turns the cache off.
   `names`, `kinds`, `sites`, `edge_kinds` (edges that are tail calls or
   references), `gaps` (functions with incomplete calls), `label_by` (how
   headings name items) and `roles` (what a node is in the result, such as
-  `"entry point"` or `"export"`, shown in headings and graphs). Addresses are strings such as `"0x401000"` so that
-  tools using 53-bit numbers do not lose precision. The output is ASCII.
+  `"entry point"` or `"export"`, shown in headings and graphs). Addresses
+  are strings such as `"0x401000"` so that tools using 53-bit numbers do not
+  lose precision. The output is ASCII.
 * **Markdown** - the report as shown, without the navigation links.
 
 The JSON reader in `call_paths/core/exporters.py` (`from_json`) loads these
@@ -303,7 +317,7 @@ written before `edge_kinds`, `gaps`, `label_by` and `roles` existed still load.
 
 ## Settings
 
-All settings are under **Settings > Call Paths**.
+All settings are under `Settings > Call Paths`.
 
 | Setting | Title | Default | Meaning |
 | --- | --- | --- | --- |
@@ -435,8 +449,10 @@ What the tests cover:
   Python sources of an installed Binary Ninja (skipped when none is found; set
   `BN_API_PATH` to point at one).
 
-The core reaches 99% line and branch coverage. The suite passes on Python
-3.10, 3.11, 3.12, 3.13 and 3.14. It does not drive a running Binary Ninja: the
+CI runs the suite on ubuntu-latest and windows-latest with Python 3.10 to
+3.13 and fails when core line and branch coverage drops below 90%
+(`fail_under = 90`); at 1.1.0 the core measured 99%. Python 3.14 was run
+locally only. The suite does not drive a running Binary Ninja: the
 commands were exercised through the stand-in only.
 
 ## License
